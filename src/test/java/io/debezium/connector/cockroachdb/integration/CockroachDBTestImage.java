@@ -19,7 +19,7 @@ public final class CockroachDBTestImage {
      * system property, which {@code pom.xml} defines. The default applies to a test that is started
      * without the build, for example from an IDE.
      */
-    public static final String VERSION = System.getProperty("cockroachdb.version", "v25.4.21");
+    public static final String VERSION = System.getProperty("cockroachdb.version", "v25.4.22");
 
     public static final DockerImageName NAME = DockerImageName.parse("cockroachdb/cockroach:" + VERSION);
 
