@@ -1247,6 +1247,14 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
      * value, in the order of the names. A property without a value has the empty string.
      */
     public Map<String, String> getChangefeedOptions() {
+        return changefeedOptions(config);
+    }
+
+    /**
+     * The changefeed options of the {@code cockroachdb.changefeed.option.<name>} properties of a configuration,
+     * for the validation of a configuration that is not a connector configuration yet.
+     */
+    static Map<String, String> changefeedOptions(Configuration config) {
         return new TreeMap<>(config.subset(CHANGEFEED_OPTION_PREFIX, true).asMap());
     }
 

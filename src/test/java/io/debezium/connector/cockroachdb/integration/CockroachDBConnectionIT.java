@@ -181,6 +181,34 @@ public class CockroachDBConnectionIT {
     }
 
     @Test
+    public void shouldAcceptAChangefeedOptionPropertyThatTheTaskPassesOn() {
+        final Map<String, String> config = getConnectorConfig();
+        config.put(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "min_checkpoint_frequency", "10s");
+
+        final Config result = new CockroachDBConnector().validate(config);
+
+        assertNoErrors(result);
+    }
+
+    @Test
+    public void shouldReportAChangefeedOptionPropertyThatTheTaskRefusesWhenTheConfigurationIsValidated() {
+        // The task refuses the property when it starts. The validation reports it before the connector exists.
+        final String property = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "cursor";
+        final Map<String, String> config = getConnectorConfig();
+        config.put(property, "1700000000000000000.0000000000");
+
+        final Config result = new CockroachDBConnector().validate(config);
+
+        assertThat(errorsOf(result, property)).singleElement().asString()
+                .contains("reserved for the connector")
+                .contains(CockroachDBConnectorConfig.CHANGEFEED_CURSOR.name());
+        assertThat(result.configValues())
+                .filteredOn(value -> !value.errorMessages().isEmpty())
+                .extracting(ConfigValue::name)
+                .containsExactly(property);
+    }
+
+    @Test
     public void shouldNotRequirePrivilegesForTheConnectionCheck() throws Exception {
         // CockroachDB checks the changefeed privileges when the changefeed is created. The validation
         // only needs a user that can log in.

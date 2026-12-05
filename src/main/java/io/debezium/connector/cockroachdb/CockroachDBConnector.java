@@ -94,6 +94,16 @@ public class CockroachDBConnector extends RelationalBaseSourceConnector {
                 typed.errorMessages().forEach(result::addErrorMessage);
             }
         }
+        // No field describes the changefeed option properties, so no field validator sees them. A property
+        // that the task refuses when it starts is reported here under its own name. Like the entries of the
+        // fields, its entry carries no value: Kafka Connect returns the values of the result to the caller.
+        for (String option : CockroachDBConnectorConfig.changefeedOptions(config).keySet()) {
+            final String refusal = CockroachDBStreamingChangeEventSource.refusalOfChangefeedOption(option);
+            if (refusal != null) {
+                results.computeIfAbsent(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + option, ConfigValue::new)
+                        .addErrorMessage(refusal);
+            }
+        }
         return results;
     }
 
