@@ -6,7 +6,13 @@
 package io.debezium.connector.cockroachdb.connection;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.HashMap;
@@ -18,6 +24,7 @@ import org.junit.jupiter.api.Test;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.cockroachdb.CockroachDBConnectorConfig;
+import io.debezium.relational.Tables;
 
 /**
  * Tests for CockroachDB connection handling.
@@ -321,5 +328,94 @@ public class CockroachDBConnectionTest {
                 "database.sslmode", "disable",
                 "database.tcpKeepAlive", "false"));
         assertThat(CockroachDBConnection.buildConnectionProperties(config).getProperty("tcpKeepAlive")).isNull();
+    }
+
+    @Test
+    public void shouldSayWhyALookupByNameFailsWhenCockroachDBRejectsTheOperatorOfTheDriver() {
+        // The error as CockroachDB v25.4.21 and v26.4.1 return it for DatabaseMetaData.getColumns() of the
+        // PostgreSQL JDBC driver 42.7.15 with a schema name and a table name, with the statement shortened.
+        final SQLException failure = new SQLException("ERROR: at or near \"~\": syntax error\n  Detail: source SQL:\n"
+                + "SELECT * FROM (SELECT current_database() AS current_database, n.nspname,c.relname,a.attname FROM pg_catalog.pg_namespace n "
+                + "WHERE a.attnum > 0 AND NOT a.attisdropped  AND n.nspname OPERATOR(pg_catalog.~~) $1 AND c.relname OPERATOR(pg_catalog.~~) $2) c "
+                + "WHERE true  ORDER BY nspname,c.relname,attnum \n  Hint: try \\h <SOURCE>", "42601");
+
+        final SQLException explained = CockroachDBConnection.withNameLookupHint(failure);
+
+        assertThat(explained.getMessage())
+                .startsWith("This CockroachDB version does not accept the operator OPERATOR(pg_catalog.~~)")
+                .contains("Upgrade CockroachDB")
+                .contains("ERROR: at or near \"~\": syntax error")
+                .endsWith("Hint: try \\h <SOURCE>");
+        assertThat(explained.getSQLState()).isEqualTo("42601");
+        assertThat((Throwable) explained.getCause()).isSameAs(failure);
+    }
+
+    @Test
+    public void shouldSayWhyALookupByNameFailsWhenTheDriverLeavesTheStatementOutOfTheMessage() {
+        // With logServerErrorDetail=false the driver reports the first line only.
+        final SQLException failure = new SQLException("ERROR: at or near \"~\": syntax error", "42601");
+
+        assertThat(CockroachDBConnection.withNameLookupHint(failure).getMessage())
+                .startsWith("This CockroachDB version does not accept the operator OPERATOR(pg_catalog.~~)")
+                .contains("Upgrade CockroachDB")
+                .endsWith("ERROR: at or near \"~\": syntax error");
+    }
+
+    @Test
+    public void shouldLeaveOtherErrorsOfALookupAsTheyAre() {
+        final SQLException otherSyntaxError = new SQLException("ERROR: at or near \"from\": syntax error", "42601");
+        // CockroachDB quotes the statement in every syntax error, and the statements of the driver contain the
+        // operator. Only the first line says where the error is.
+        final SQLException otherSyntaxErrorInALookupByName = new SQLException("ERROR: at or near \"from\": syntax error\n  Detail: source SQL:\n"
+                + "SELECT n.nspname FROM pg_catalog.pg_namespace n WHERE n.nspname OPERATOR(pg_catalog.~~) $1 AND c.relname OPERATOR(pg_catalog.~) '^pg_'",
+                "42601");
+        final SQLException missingTable = new SQLException("ERROR: relation \"t\" does not exist", "42P01");
+        final SQLException tildeInAnotherError = new SQLException("ERROR: at or near \"~\": syntax error", "XXUUU");
+        final SQLException withoutState = new SQLException("ERROR: at or near \"~\": syntax error");
+        final SQLException withoutMessage = new SQLException(null, "42601");
+
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(otherSyntaxError)).isSameAs(otherSyntaxError);
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(otherSyntaxErrorInALookupByName)).isSameAs(otherSyntaxErrorInALookupByName);
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(missingTable)).isSameAs(missingTable);
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(tildeInAnotherError)).isSameAs(tildeInAnotherError);
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(withoutState)).isSameAs(withoutState);
+        assertThat((Throwable) CockroachDBConnection.withNameLookupHint(withoutMessage)).isSameAs(withoutMessage);
+    }
+
+    @Test
+    public void shouldSayWhyAReadOfTheTableSchemasFailsWhenCockroachDBRejectsTheOperatorOfTheDriver() throws SQLException {
+        // Every read of a table schema goes through readSchema(): the start of a task, the read after a schema
+        // change, and an incremental snapshot. For a table that the schema does not have yet, the incremental
+        // snapshot of Debezium core passes the schema name, as this call does.
+        final SQLException failure = new SQLException("ERROR: at or near \"~\": syntax error", "42601");
+        final CockroachDBConnection lookup = connectionWhoseLookupOfTablesFailsWith(failure);
+
+        assertThatThrownBy(() -> lookup.readSchema(new Tables(), null, "public", null, null, true))
+                .isInstanceOf(SQLException.class)
+                .hasMessageStartingWith("This CockroachDB version does not accept the operator OPERATOR(pg_catalog.~~)")
+                .hasMessageEndingWith("ERROR: at or near \"~\": syntax error")
+                .satisfies(explained -> assertThat(explained.getCause()).isSameAs(failure));
+    }
+
+    @Test
+    public void shouldLeaveOtherErrorsOfAReadOfTheTableSchemasAsTheyAre() throws SQLException {
+        final SQLException failure = new SQLException("ERROR: relation \"t\" does not exist", "42P01");
+        final CockroachDBConnection lookup = connectionWhoseLookupOfTablesFailsWith(failure);
+
+        assertThatThrownBy(() -> lookup.readSchema(new Tables(), null, "public", null, null, true)).isSameAs(failure);
+    }
+
+    private CockroachDBConnection connectionWhoseLookupOfTablesFailsWith(SQLException failure) throws SQLException {
+        final DatabaseMetaData metadata = mock(DatabaseMetaData.class);
+        when(metadata.getSearchStringEscape()).thenReturn("\\");
+        when(metadata.getTables(any(), any(), any(), any())).thenThrow(failure);
+        final Connection jdbcConnection = mock(Connection.class);
+        when(jdbcConnection.getMetaData()).thenReturn(metadata);
+        return new CockroachDBConnection(config) {
+            @Override
+            public synchronized Connection connection() {
+                return jdbcConnection;
+            }
+        };
     }
 }
