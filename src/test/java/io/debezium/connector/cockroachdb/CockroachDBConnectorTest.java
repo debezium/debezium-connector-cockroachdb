@@ -16,15 +16,24 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Properties;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigValue;
+import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import io.debezium.DebeziumException;
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
+import io.debezium.embedded.EmbeddedEngineConfig;
+import io.debezium.engine.ChangeEvent;
+import io.debezium.engine.DebeziumEngine;
+import io.debezium.engine.format.Json;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 
 /**
@@ -146,6 +155,138 @@ public class CockroachDBConnectorTest {
     }
 
     @Test
+    public void shouldReportAChangefeedOptionPropertyThatTheTaskRefusesWhenTheConfigurationIsValidated() throws Exception {
+        // The task refuses these properties when it starts: an option that is reserved for the connector, in
+        // any case, the option that the connector does not support, and a name that is no option name. The
+        // empty name is the prefix alone. No field describes the properties, so no field validator sees them.
+        for (String option : List.of("cursor", "ENVELOPE", "kafka_sink_config", "split_column_families", "min-checkpoint-frequency",
+                "min_checkpoint_frequency = '1s', envelope", "")) {
+            final String property = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + option;
+            final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+            props.put(property, "x");
+
+            final Config result = new CockroachDBConnector().validate(props);
+
+            assertThat(errorsOf(result, property)).as("property %s", property).containsExactly(refusalOfTheTask(props));
+            // Nothing listens on the port, so an attempt to connect would add an error to the host name.
+            assertThat(errorsOf(result, HOSTNAME)).as("property %s", property).isEmpty();
+        }
+    }
+
+    @Test
+    public void shouldReportEveryChangefeedOptionPropertyThatTheTaskRefuses() throws Exception {
+        // The task stops at the first one. The validation names each of them at its property. Two names that
+        // differ only in case are two properties.
+        final String cursor = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "cursor";
+        final String cursorInUpperCase = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "CURSOR";
+        final String resolved = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "resolved";
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(cursor, "1700000000000000000.0000000000");
+        props.put(cursorInUpperCase, "1700000000000000000.0000000000");
+        props.put(resolved, "5s");
+        props.put(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "min_checkpoint_frequency", "10s");
+
+        final Config result = new CockroachDBConnector().validate(props);
+
+        assertThat(errorsOf(result, cursor)).singleElement().asString()
+                .contains("reserved for the connector")
+                .contains(CockroachDBConnectorConfig.CHANGEFEED_CURSOR.name());
+        assertThat(errorsOf(result, cursorInUpperCase)).singleElement().asString()
+                .contains(cursorInUpperCase)
+                .contains("reserved for the connector")
+                .contains(CockroachDBConnectorConfig.CHANGEFEED_CURSOR.name());
+        assertThat(errorsOf(result, resolved)).singleElement().asString()
+                .contains("reserved for the connector")
+                .contains(CockroachDBConnectorConfig.CHANGEFEED_RESOLVED_INTERVAL.name());
+        assertThat(result.configValues())
+                .filteredOn(value -> !value.errorMessages().isEmpty())
+                .extracting(ConfigValue::name)
+                .containsExactlyInAnyOrder(cursor, cursorInUpperCase, resolved);
+    }
+
+    @Test
+    public void shouldNotReturnTheValueOfAChangefeedOptionPropertyThatTheTaskRefuses() throws Exception {
+        // Kafka Connect returns the value of every entry of the validation result to the caller, after it has
+        // resolved the configuration providers. The entry of a refused property names the property and
+        // carries no value.
+        final String property = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "cursor";
+        final String valueOfTheProperty = "a value that stays in the configuration";
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(property, valueOfTheProperty);
+
+        final Config result = new CockroachDBConnector().validate(props);
+
+        assertThat(errorsOf(result, property)).hasSize(1);
+        assertThat(result.configValues()).allSatisfy(value -> {
+            assertThat(String.valueOf(value.value())).as("value of %s", value.name()).doesNotContain(valueOfTheProperty);
+            assertThat(value.errorMessages()).as("messages of %s", value.name()).noneMatch(message -> message.contains(valueOfTheProperty));
+        });
+    }
+
+    @Test
+    @Timeout(60)
+    public void shouldNotStartInTheEmbeddedEngineWithAChangefeedOptionPropertyThatTheTaskRefuses() throws Exception {
+        // The embedded engine validates the configuration before it starts the connector, as Kafka Connect does
+        // before it creates one. Nothing listens on the port, so a task that started would fail at the connection.
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "cursor", "1700000000000000000.0000000000");
+        final Properties engineProps = new Properties();
+        engineProps.putAll(props);
+        engineProps.setProperty(EmbeddedEngineConfig.ENGINE_NAME.name(), "engine");
+        engineProps.setProperty(EmbeddedEngineConfig.CONNECTOR_CLASS.name(), CockroachDBConnector.class.getName());
+        engineProps.setProperty(EmbeddedEngineConfig.OFFSET_STORAGE.name(), MemoryOffsetBackingStore.class.getName());
+        final AtomicBoolean success = new AtomicBoolean(true);
+        final AtomicReference<String> message = new AtomicReference<>();
+        final DebeziumEngine<ChangeEvent<String, String>> engine = DebeziumEngine.create(Json.class)
+                .using(engineProps)
+                .notifying(record -> {
+                })
+                .using((succeeded, text, error) -> {
+                    success.set(succeeded);
+                    message.set(text);
+                })
+                .build();
+
+        // Returns when the engine has stopped.
+        engine.run();
+
+        assertThat(success).isFalse();
+        assertThat(message.get()).contains(refusalOfTheTask(props));
+    }
+
+    @Test
+    public void shouldNotReportTheListOfChangefeedOptions() throws Exception {
+        // The connector passes the deprecated list on to CockroachDB and refuses nothing in it, so the
+        // validation does not read it.
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(CockroachDBConnectorConfig.CHANGEFEED_SINK_OPTIONS.name(), "cursor = '1700000000000000000.0000000000', split_column_families");
+
+        final Config result = new CockroachDBConnector().validate(props);
+
+        // The properties are in order, so the validation goes on to the connection, which nothing answers.
+        assertThat(result.configValues())
+                .filteredOn(value -> !value.errorMessages().isEmpty())
+                .extracting(ConfigValue::name)
+                .containsExactly(HOSTNAME);
+    }
+
+    @Test
+    public void shouldAcceptAChangefeedOptionPropertyThatTheTaskPassesOn() throws Exception {
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "min_checkpoint_frequency", "10s");
+        props.put(CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + "protect_data_from_gc_on_pause", "");
+
+        final Config result = new CockroachDBConnector().validate(props);
+
+        // The properties are in order, so the validation goes on to the connection, which nothing answers.
+        assertThat(result.configValues())
+                .filteredOn(value -> !value.errorMessages().isEmpty())
+                .extracting(ConfigValue::name)
+                .containsExactly(HOSTNAME);
+        assertThat(errorsOf(result, HOSTNAME)).anyMatch(message -> message.startsWith("Unable to connect: "));
+    }
+
+    @Test
     public void shouldReportAConnectionThatFailsWhenTheConfigurationIsValidated() throws Exception {
         final Config result = new CockroachDBConnector().validate(propertiesOfADatabaseThatDoesNotListen());
 
@@ -189,7 +330,6 @@ public class CockroachDBConnectorTest {
         }
     }
 
-    /** Properties of a database on a local port that has just been free, so a connection to it is refused. */
     @Test
     @Timeout(30)
     public void shouldNotKeepWaitingForADatabaseThatStopsAnswering() throws Exception {
@@ -225,6 +365,7 @@ public class CockroachDBConnectorTest {
         }
     }
 
+    /** Properties of a database on a local port that has just been free, so a connection to it is refused. */
     private static Map<String, String> propertiesOfADatabaseThatDoesNotListen() throws IOException {
         final int port;
         try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getByName(LOCAL_ADDRESS))) {
@@ -242,6 +383,17 @@ public class CockroachDBConnectorTest {
         props.put(RelationalDatabaseConnectorConfig.DATABASE_NAME.name(), "defaultdb");
         props.put(CommonConnectorConfig.TOPIC_PREFIX.name(), "test");
         return props;
+    }
+
+    /** The message with which the task refuses a configuration when it starts. */
+    private static String refusalOfTheTask(Map<String, String> props) {
+        try {
+            new CockroachDBStreamingChangeEventSource(new CockroachDBConnectorConfig(Configuration.from(props)), null, null, null, null);
+        }
+        catch (DebeziumException e) {
+            return e.getMessage();
+        }
+        throw new AssertionError("The task accepts the configuration");
     }
 
     private static List<String> errorsOf(Config result, String property) {

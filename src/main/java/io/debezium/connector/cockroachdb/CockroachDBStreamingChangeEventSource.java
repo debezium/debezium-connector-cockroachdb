@@ -3150,24 +3150,39 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         final List<String> options = new ArrayList<>();
         for (Map.Entry<String, String> option : properties.entrySet()) {
             final String name = option.getKey();
-            final String property = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + name;
-            if (!name.matches(CHANGEFEED_OPTION_NAME)) {
-                throw new DebeziumException("The property " + property + " does not name a changefeed option. "
-                        + "The name of an option consists of letters, digits and underscores.");
-            }
-            if (SPLIT_COLUMN_FAMILIES.equalsIgnoreCase(name)) {
-                throw new DebeziumException("The property " + property + " sets a changefeed option that the connector "
-                        + "does not support. " + NO_CHANGEFEED_PER_COLUMN_FAMILY);
-            }
-            final String ownProperty = OPTIONS_RESERVED_FOR_THE_CONNECTOR.get(name.toLowerCase(Locale.ROOT));
-            if (ownProperty != null) {
-                throw new DebeziumException("The property " + property + " sets a changefeed option that is reserved "
-                        + "for the connector. " + ownProperty);
+            final String refusal = refusalOfChangefeedOption(name);
+            if (refusal != null) {
+                throw new DebeziumException(refusal);
             }
             final String value = option.getValue().trim();
             options.add(value.isEmpty() ? name : name + " = '" + sanitizeLiteral(value) + "'");
         }
         return options;
+    }
+
+    /**
+     * Why the connector refuses the {@code cockroachdb.changefeed.option.<name>} property for an option, or
+     * {@code null} for an option that it passes on. The task refuses such a property when it starts, and the
+     * validation of the configuration reports it.
+     *
+     * @param name the part of the property name that follows the prefix
+     */
+    static String refusalOfChangefeedOption(String name) {
+        final String property = CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + name;
+        if (!name.matches(CHANGEFEED_OPTION_NAME)) {
+            return "The property " + property + " does not name a changefeed option. "
+                    + "The name of an option consists of letters, digits and underscores.";
+        }
+        if (SPLIT_COLUMN_FAMILIES.equalsIgnoreCase(name)) {
+            return "The property " + property + " sets a changefeed option that the connector "
+                    + "does not support. " + NO_CHANGEFEED_PER_COLUMN_FAMILY;
+        }
+        final String ownProperty = OPTIONS_RESERVED_FOR_THE_CONNECTOR.get(name.toLowerCase(Locale.ROOT));
+        if (ownProperty != null) {
+            return "The property " + property + " sets a changefeed option that is reserved "
+                    + "for the connector. " + ownProperty;
+        }
+        return null;
     }
 
     /**
