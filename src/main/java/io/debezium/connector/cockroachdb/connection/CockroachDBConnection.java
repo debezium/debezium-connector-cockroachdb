@@ -17,6 +17,9 @@ import org.slf4j.LoggerFactory;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorConfig;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.relational.Tables;
+import io.debezium.relational.Tables.ColumnNameFilter;
+import io.debezium.relational.Tables.TableFilter;
 
 /**
  * Manages JDBC connections to CockroachDB extending Debezium's {@link JdbcConnection}.
@@ -35,6 +38,16 @@ public class CockroachDBConnection extends JdbcConnection {
     private static final String DEADLOCK_DETECTED = "40P01";
     private static final String ADMIN_SHUTDOWN = "57P01";
     private static final String CONNECTION_EXCEPTION_CLASS_PREFIX = "08";
+    private static final String SYNTAX_ERROR = "42601";
+
+    /**
+     * How CockroachDB reports the operator {@code OPERATOR(pg_catalog.~~)} when its parser does not know it.
+     */
+    private static final String NAME_OPERATOR_ERROR_TEXT = "at or near \"~\": syntax error";
+
+    private static final String NAME_LOOKUP_HINT = "This CockroachDB version does not accept the operator OPERATOR(pg_catalog.~~), "
+            + "which the PostgreSQL JDBC driver uses to look up tables and columns by name. "
+            + "Upgrade CockroachDB to a release that accepts the operator. CockroachDB reports: ";
 
     private final CockroachDBConnectorConfig connectorConfig;
 
@@ -207,6 +220,39 @@ public class CockroachDBConnection extends JdbcConnection {
         props.setProperty("connectTimeout", String.valueOf(connect > 0 ? Math.min(connect, limit) : limit));
         props.setProperty("socketTimeout", String.valueOf(limit));
         return props;
+    }
+
+    /**
+     * Reads the table definitions as {@link JdbcConnection#readSchema} does. Every read of a table schema goes
+     * through this method: the start of a task, the read after a schema change, and an incremental snapshot.
+     * When the read fails because CockroachDB does not accept the operator that the PostgreSQL JDBC driver uses
+     * for a lookup by name, the error says so.
+     */
+    @Override
+    public void readSchema(Tables tables, String catalogName, String schemaName, TableFilter tableFilter,
+                           ColumnNameFilter columnFilter, boolean removeTablesNotFoundInJdbc)
+            throws SQLException {
+        try {
+            super.readSchema(tables, catalogName, schemaName, tableFilter, columnFilter, removeTablesNotFoundInJdbc);
+        }
+        catch (SQLException e) {
+            throw withNameLookupHint(e);
+        }
+    }
+
+    /**
+     * Says why a lookup of a table or its columns failed when CockroachDB does not accept the operator that the
+     * PostgreSQL JDBC driver writes into its catalog queries for a name. The driver does that since version
+     * 42.7.15, and CockroachDB releases that do not know the operator answer with a syntax error. The
+     * explanation comes first, because the error of CockroachDB quotes the whole catalog query. Every other
+     * error comes back as it is.
+     */
+    static SQLException withNameLookupHint(SQLException failure) {
+        final String message = failure.getMessage();
+        if (!SYNTAX_ERROR.equals(failure.getSQLState()) || message == null || !message.contains(NAME_OPERATOR_ERROR_TEXT)) {
+            return failure;
+        }
+        return new SQLException(NAME_LOOKUP_HINT + message, failure.getSQLState(), failure);
     }
 
     private static CockroachDBConnectorConfig.SecureConnectionMode parseSslMode(CockroachDBConnectorConfig config) {
