@@ -484,7 +484,8 @@ public class CockroachDBChangeRecordEmitterTest {
 
         Object[] infinity = edgeValues("{\"d\": \"infinity\", \"ts\": \"294277-01-01T23:59:59.999999\", "
                 + "\"tstz\": \"294277-01-01T23:59:59.999999Z\", \"t\": \"24:00:00\", \"ttz\": \"24:00:00+00\"}", columns);
-        assertThat(infinity).containsExactly(2146033979, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
+        // An infinite DATE stays null: the Debezium JDBC sink fails at the value of the PostgreSQL connector.
+        assertThat(infinity).containsExactly(null, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
 
         Object[] negativeInfinity = edgeValues("{\"d\": \"-infinity\", \"ts\": \"-4714-11-23T00:00:00\", "
                 + "\"tstz\": \"-4714-11-23T00:00:00Z\", \"t\": \"00:00:00\", \"ttz\": \"00:00:00-15:59\"}", columns);

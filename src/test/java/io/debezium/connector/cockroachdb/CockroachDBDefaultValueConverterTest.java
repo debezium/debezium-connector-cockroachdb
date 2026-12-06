@@ -228,17 +228,27 @@ public class CockroachDBDefaultValueConverterTest {
 
     @Test
     public void shouldParseInfiniteDefaults() {
-        assertThat(converter.parseDefaultValue(column("DATE"), "'infinity':::DATE")).contains(2146033979);
-        assertThat(converter.parseDefaultValue(column("DATE"), "'-infinity':::DATE")).contains(-2147472691);
-        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'infinity':::TIMESTAMP")).contains(Long.MAX_VALUE);
-        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'-infinity':::TIMESTAMP")).contains(Long.MIN_VALUE);
         assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'infinity':::TIMESTAMPTZ")).contains("infinity");
         assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'-infinity':::TIMESTAMPTZ")).contains("-infinity");
     }
 
+    // The Debezium JDBC sink writes the default of a field into the definition of the column that it creates.
+    // It fails at an infinite DATE or TIMESTAMP default and at a default in a year of more than four digits,
+    // and it loses the era of a DATE default before the common era. Such a column has no default in the schema.
+
+    @Test
+    public void shouldLeaveOutInfiniteDateAndTimestampDefaults() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'infinity':::DATE")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("DATE"), "'-infinity':::DATE")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'infinity':::TIMESTAMP")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'-infinity':::TIMESTAMP")).isEmpty();
+    }
+
     @Test
     public void shouldParseDefaultsBeforeTheCommonEra() {
-        assertThat(converter.parseDefaultValue(column("DATE"), "'0044-03-15 BC':::DATE")).contains((int) LocalDate.of(-43, 3, 15).toEpochDay());
+        // The sink would write this DATE default without its era.
+        assertThat(converter.parseDefaultValue(column("DATE"), "'0044-03-15 BC':::DATE")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("DATE"), "'0001-01-01':::DATE")).contains((int) LocalDate.of(1, 1, 1).toEpochDay());
         assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'0044-03-15 12:00:00 BC':::TIMESTAMP")).contains(-63517780800000000L);
         assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'0044-03-15 12:00:00+00 BC':::TIMESTAMPTZ")).contains("-0043-03-15T12:00:00Z");
         // The same default in a session with the time zone America/New_York.
@@ -247,15 +257,22 @@ public class CockroachDBDefaultValueConverterTest {
     }
 
     @Test
-    public void shouldParseDefaultsOfAYearWithMoreThanFourDigits() {
-        assertThat(converter.parseDefaultValue(column("DATE"), "'10000-01-01':::DATE")).contains((int) LocalDate.of(10000, 1, 1).toEpochDay());
-        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'10000-01-01 00:00:00':::TIMESTAMP")).contains(253402300800000000L);
-        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'10000-01-01 00:00:00+00':::TIMESTAMPTZ")).contains("+10000-01-01T00:00:00Z");
+    public void shouldLeaveOutDefaultsOfAYearWithMoreThanFourDigits() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'10000-01-01':::DATE")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'10000-01-01 00:00:00':::TIMESTAMP")).isEmpty();
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'10000-01-01 00:00:00+00':::TIMESTAMPTZ")).isEmpty();
         // The same default in a session with the time zone America/New_York, where it is in the year 9999.
-        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'9999-12-31 19:00:00-05':::TIMESTAMPTZ")).contains("+10000-01-01T00:00:00Z");
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'9999-12-31 19:00:00-05':::TIMESTAMPTZ")).isEmpty();
         // The latest TIMESTAMPTZ in a session with the time zone Asia/Kolkata, where it is in the year after.
-        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'294277-01-01 05:29:59.999999+05:30':::TIMESTAMPTZ"))
-                .contains("+294276-12-31T23:59:59.999999Z");
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'294277-01-01 05:29:59.999999+05:30':::TIMESTAMPTZ")).isEmpty();
+    }
+
+    @Test
+    public void shouldParseDefaultsAtTheEndOfTheYear9999() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'9999-12-31':::DATE")).contains((int) LocalDate.of(9999, 12, 31).toEpochDay());
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'9999-12-31 23:59:59.999999':::TIMESTAMP")).contains(253402300799999999L);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'9999-12-31 23:59:59.999999+00':::TIMESTAMPTZ"))
+                .contains("9999-12-31T23:59:59.999999Z");
     }
 
     @Test
@@ -430,16 +447,17 @@ public class CockroachDBDefaultValueConverterTest {
     }
 
     @Test
-    public void shouldParseInfiniteFloatDefault() {
+    public void shouldLeaveOutInfiniteFloatDefault() {
+        // The Debezium JDBC sink fails when it writes an infinite default into the definition of a column.
         Column float8 = column("float8", Types.DOUBLE);
-        assertThat(converter.parseDefaultValue(float8, "+Inf")).contains(Double.POSITIVE_INFINITY);
-        assertThat(converter.parseDefaultValue(float8, "-Inf")).contains(Double.NEGATIVE_INFINITY);
+        assertThat(converter.parseDefaultValue(float8, "+Inf")).isEmpty();
+        assertThat(converter.parseDefaultValue(float8, "-Inf")).isEmpty();
         assertThat(converter.parseDefaultValue(float8, "NaN")).contains(Double.NaN);
         assertThat(converter.parseDefaultValue(float8, "-1.5")).contains(-1.5d);
         assertThat(converter.parseDefaultValue(float8, "1e+300")).contains(1e300d);
         Column float4 = column("float4", Types.REAL);
-        assertThat(converter.parseDefaultValue(float4, "+Inf")).contains(Float.POSITIVE_INFINITY);
-        assertThat(converter.parseDefaultValue(float4, "-Inf")).contains(Float.NEGATIVE_INFINITY);
+        assertThat(converter.parseDefaultValue(float4, "+Inf")).isEmpty();
+        assertThat(converter.parseDefaultValue(float4, "-Inf")).isEmpty();
         assertThat(converter.parseDefaultValue(float4, "NaN")).contains(Float.NaN);
         assertThat(converter.parseDefaultValue(float4, "0.1")).contains(0.1f);
     }

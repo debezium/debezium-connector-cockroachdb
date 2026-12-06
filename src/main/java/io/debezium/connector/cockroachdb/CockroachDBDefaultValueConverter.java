@@ -58,6 +58,17 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CockroachDBDefaultValueConverter.class);
 
+    /**
+     * The first and the last {@code DATE} and the last {@code TIMESTAMP} that the schema carries as the default
+     * of a column. A sink that creates a column from the schema writes the default into the definition of the
+     * column. The Debezium JDBC sink fails at a default in a year of more than four digits and at an infinite
+     * {@code DATE} or {@code TIMESTAMP} default, and it loses the era of a {@code DATE} default before the
+     * common era. A column with such a default has no default in the schema.
+     */
+    private static final int EARLIEST_DEFAULT_DATE = CockroachDBTemporalConversions.parseDateDays("0001-01-01");
+    private static final int LATEST_DEFAULT_DATE = CockroachDBTemporalConversions.parseDateDays("9999-12-31");
+    private static final long LATEST_DEFAULT_TIMESTAMP = CockroachDBTemporalConversions.parseTimestampMicros("9999-12-31T23:59:59.999999");
+
     private static final Pattern CRDB_TYPE_ANNOTATION = Pattern.compile(":::[A-Za-z0-9_ ]+(\\[\\])?$");
     private static final Pattern PG_TYPE_CAST = Pattern.compile("::[A-Za-z0-9_ ]+(\\[\\])?$");
     private static final Pattern FUNCTION_CALL = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*\\s*\\(");
@@ -112,17 +123,25 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("INT64", (c, v) -> Long.parseLong(v));
         register("SERIAL", (c, v) -> Long.parseLong(v));
 
-        // CockroachDB writes an infinite default as +Inf or -Inf, which Java does not read.
+        // CockroachDB writes an infinite default as +Inf or -Inf. A column with such a default has no default
+        // in the schema: the Debezium JDBC sink fails when it writes an infinite default into the definition
+        // of a column that it creates.
         Mapper float4Mapper = (c, v) -> {
             final Double special = specialFloat(v);
-            return special != null ? Float.valueOf(special.floatValue()) : Float.valueOf(Float.parseFloat(v));
+            if (special == null) {
+                return Float.valueOf(Float.parseFloat(v));
+            }
+            return special.isInfinite() ? null : Float.valueOf(special.floatValue());
         };
         register("FLOAT4", float4Mapper);
         register("REAL", float4Mapper);
 
         Mapper float8Mapper = (c, v) -> {
             final Double special = specialFloat(v);
-            return special != null ? special : Double.valueOf(Double.parseDouble(v));
+            if (special == null) {
+                return Double.valueOf(Double.parseDouble(v));
+            }
+            return special.isInfinite() ? null : special;
         };
         register("FLOAT8", float8Mapper);
         register("DOUBLE PRECISION", float8Mapper);
@@ -155,7 +174,12 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("VARBIT", passthroughString);
         register("BIT VARYING", passthroughString);
 
-        register("DATE", (c, v) -> CockroachDBTemporalConversions.parseDateDays(v));
+        // A DATE default outside the years 1 to 9999 is left out, see EARLIEST_DEFAULT_DATE.
+        Mapper dateMapper = (c, v) -> {
+            final Integer days = CockroachDBTemporalConversions.parseDateDays(v);
+            return days != null && days >= EARLIEST_DEFAULT_DATE && days <= LATEST_DEFAULT_DATE ? days : null;
+        };
+        register("DATE", dateMapper);
 
         // CockroachDB writes temporal defaults as SQL literals with a space separator (for example
         // '2026-01-01 12:00:00'), an hour-only offset (for example '+00') and the suffix BC for a year
@@ -163,15 +187,21 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         // conversions so the default value matches the schema type each temporal column maps to:
         // TIMESTAMP -> MicroTimestamp (long), TIMESTAMPTZ -> ZonedTimestamp (string),
         // TIME -> MicroTime (long), TIMETZ -> ZonedTime (string).
-        Mapper microTimestampMapper = (c, v) -> CockroachDBTemporalConversions
-                .parseTimestampMicros(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
+        // An infinite TIMESTAMP default and one after the year 9999 are left out, see LATEST_DEFAULT_TIMESTAMP.
+        Mapper microTimestampMapper = (c, v) -> {
+            final Long micros = CockroachDBTemporalConversions.parseTimestampMicros(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
+            return micros != null && micros != CockroachDBTemporalConversions.NEGATIVE_INFINITY_TIMESTAMP && micros <= LATEST_DEFAULT_TIMESTAMP ? micros : null;
+        };
         register("TIMESTAMP", microTimestampMapper);
         register("TIMESTAMP WITHOUT TIME ZONE", microTimestampMapper);
 
         // CockroachDB writes the default of a TIMESTAMPTZ column in the time zone of the session, which is
         // the time zone of the JVM. The default is moved to UTC, the offset that the value of an event has.
-        Mapper zonedTimestampMapper = (c, v) -> CockroachDBTemporalConversions
-                .normalizeZonedTimestampToUtc(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
+        // A default after the year 9999 is left out, see LATEST_DEFAULT_TIMESTAMP: such a year has a sign.
+        Mapper zonedTimestampMapper = (c, v) -> {
+            final String timestamp = CockroachDBTemporalConversions.normalizeZonedTimestampToUtc(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
+            return timestamp != null && timestamp.startsWith("+") ? null : timestamp;
+        };
         register("TIMESTAMPTZ", zonedTimestampMapper);
         register("TIMESTAMP WITH TIME ZONE", zonedTimestampMapper);
 
