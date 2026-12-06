@@ -606,7 +606,7 @@ public class CockroachDBConnectionTest {
     }
 
     @Test
-    public void positionOfAnEarlierVersionIsBoundAsBefore() throws Exception {
+    public void boundThatIsNotTextIsBoundAsEveryConnectorBindsIt() throws Exception {
         final PreparedStatement statement = mock(PreparedStatement.class);
         final Column id = payments().columnWithName("id");
 

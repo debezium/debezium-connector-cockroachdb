@@ -8,6 +8,7 @@ package io.debezium.connector.cockroachdb.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.ResultSet;
@@ -21,6 +22,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
+import java.util.stream.LongStream;
 
 import org.apache.kafka.common.metrics.PluginMetrics;
 import org.apache.kafka.connect.data.Struct;
@@ -39,6 +41,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
+import io.debezium.connector.cockroachdb.CockroachDBSignalBasedIncrementalSnapshotChangeEventSource;
 import io.debezium.connector.common.BaseSourceTask;
 import io.debezium.junit.logging.LogInterceptor;
 
@@ -429,6 +432,99 @@ public class CockroachDBSinklessIT {
             Thread.sleep(50);
         }
         return false;
+    }
+
+    /**
+     * An incremental snapshot continues after a restart of the connector, with the rows after the last row that
+     * it had emitted (debezium/dbz#3262). The offsets that a start finds are the offsets of one record of the
+     * run before it, as Kafka Connect stores them when the connector stops after that record.
+     * <p>The cursor of the first restart is earlier than the signal of the snapshot, so CockroachDB delivers
+     * the signal again. The signal must not add the table a second time.
+     * <p>The second restart follows a stop before the snapshot has emitted a row since the first one. The
+     * offsets of the records until then have to keep the last row of the snapshot.
+     */
+    @Test
+    public void shouldContinueAnIncrementalSnapshotAfterARestart() throws Exception {
+        final int rows = 12;
+        final String table = "sinkless_restart_rows";
+        final String signals = "sinkless_restart_signal";
+        // A changefeed that starts at a cursor delivers the rows since the cursor in the order of their keys.
+        // The signals that open and close the window of a chunk have ids that start with a UUID, so this
+        // signal arrives before them after a restart, and its record comes before a row of the snapshot.
+        final String signal = "0-snapshot";
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE " + table + " (id INT8 PRIMARY KEY, name STRING NOT NULL)");
+            stmt.execute("INSERT INTO " + table + " SELECT i, 'name-' || i::STRING FROM generate_series(1, " + rows + ") AS g(i)");
+            stmt.execute("CREATE TABLE " + signals + " (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        }
+        final Map<String, String> config = sinklessConfig();
+        config.put("table.include.list", "public." + signals + ",public." + table);
+        config.put("signal.data.collection", DATABASE_NAME + ".public." + signals);
+        config.put("incremental.snapshot.chunk.size", "2");
+        // A heartbeat record has the offsets with the resolved timestamp of the initial scan.
+        config.put("heartbeat.interval.ms", "1000");
+        final LogInterceptor pipeline = new LogInterceptor("io.debezium.pipeline");
+
+        // --- Run 1 starts the snapshot. ---
+        startTask(config);
+        final List<SourceRecord> firstRun = new ArrayList<>();
+        pollUntil(firstRun, 120, () -> countOp(firstRun, "r") >= rows && hasResolvedCursor(firstRun));
+        assertThat(hasResolvedCursor(firstRun)).as("Run 1 should have a resolved timestamp before the signal").isTrue();
+        final BigDecimal signalAt;
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("INSERT INTO " + signals + " VALUES ('" + signal + "', 'execute-snapshot', '{\"data-collections\": [\"" + DATABASE_NAME
+                    + ".public." + table + "\"], \"type\": \"incremental\"}')");
+            try (ResultSet rs = stmt.executeQuery("SELECT crdb_internal_mvcc_timestamp::STRING FROM " + signals + " WHERE id = '" + signal + "'")) {
+                assertThat(rs.next()).isTrue();
+                signalAt = new BigDecimal(rs.getString(1));
+            }
+        }
+        pollUntil(firstRun, 120, () -> IncrementalSnapshotRecords.ids(firstRun, table).size() >= 3);
+        assertThat(IncrementalSnapshotRecords.ids(firstRun, table)).as("Rows of the snapshot in run 1").startsWith(1L, 2L, 3L);
+        task.stop();
+
+        // The connector has stopped after the record of row 3, which is the first row of the second chunk. No
+        // resolved timestamp has arrived since the signal: the cursor is the one of the record of the signal.
+        final Map<String, Object> afterRow3 = new HashMap<>(firstRun.get(IncrementalSnapshotRecords.indexOf(firstRun, table, 3)).sourceOffset());
+        final SourceRecord recordOfSignal = firstRun.stream()
+                .filter(record -> record.topic().endsWith("." + signals) && record.key() instanceof Struct
+                        && signal.equals(((Struct) record.key()).getString("id")))
+                .findFirst().orElseThrow(() -> new AssertionError("Run 1 should emit the record of the signal"));
+        final String cursorOfSignal = String.valueOf(recordOfSignal.sourceOffset().get("offset.cursor"));
+        assertThat(new BigDecimal(cursorOfSignal)).as("Cursor of the offsets when the signal arrived").isLessThan(signalAt);
+        afterRow3.put("offset.cursor", cursorOfSignal);
+        storedOffset.set(afterRow3);
+
+        // --- Run 2 continues after row 3. CockroachDB delivers the signal again. ---
+        final LogInterceptor snapshot = new LogInterceptor(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        startTask(config);
+        final List<SourceRecord> secondRun = new ArrayList<>();
+        pollUntil(secondRun, 120, () -> IncrementalSnapshotRecords.ids(secondRun, table).contains((long) rows));
+        task.stop();
+        assertThat(IncrementalSnapshotRecords.ids(secondRun, table)).as("Rows of the snapshot after the first restart")
+                .containsExactlyElementsOf(LongStream.rangeClosed(4, rows).boxed().toList());
+        assertThat(snapshot.containsMessage("CockroachDB has delivered the signal again")).as("The signal of the running snapshot arrived again").isTrue();
+
+        // The connector has stopped after the last record before the first row that the snapshot emitted in
+        // run 2. Without such a record it has stopped after that row.
+        final int firstRowOfSecondRun = IncrementalSnapshotRecords.indexOf(secondRun, table, 1);
+        final boolean stoppedBeforeARow = firstRowOfSecondRun > 0;
+        LOGGER.info("Run 2 emitted {} record(s) before the first row of the snapshot", firstRowOfSecondRun);
+        storedOffset.set(new HashMap<>(secondRun.get(stoppedBeforeARow ? firstRowOfSecondRun - 1 : firstRowOfSecondRun).sourceOffset()));
+
+        // --- Run 3 continues after the last row of the offsets, and reads the table to its end. ---
+        final LogInterceptor lastRun = new LogInterceptor("io.debezium.pipeline");
+        final String finished = "incremental snapshotting of table '" + DATABASE_NAME + ".public." + table + "' finished";
+        startTask(config);
+        final List<SourceRecord> thirdRun = new ArrayList<>();
+        pollUntil(thirdRun, 120, () -> lastRun.containsMessage(finished));
+        // The rows of the last chunk are emitted before the query that finds no more rows.
+        pollUntil(thirdRun, 3, () -> false);
+
+        assertThat(lastRun.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        assertThat(IncrementalSnapshotRecords.ids(thirdRun, table)).as("Rows of the snapshot after the second restart")
+                .containsExactlyElementsOf(LongStream.rangeClosed(stoppedBeforeARow ? 4 : 5, rows).boxed().toList());
+        assertThat(pipeline.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
     }
 
     private static boolean isInsertedItem(SourceRecord record) {
