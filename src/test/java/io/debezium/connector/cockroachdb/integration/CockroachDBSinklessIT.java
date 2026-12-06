@@ -303,6 +303,44 @@ public class CockroachDBSinklessIT {
         assertThat(countOp(allRecords, "c")).as("The inserted row should arrive as a create").isGreaterThanOrEqualTo(1L);
     }
 
+    @Test
+    public void shouldStreamWhenTheSessionWritesBytesAsBase64() throws Exception {
+        // The changefeed returns the key and the value of an event as BYTES, in the form of the session
+        // (debezium/dbz#3255).
+        // Role defaults do not apply to root, so the connector gets a user of its own.
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE USER IF NOT EXISTS base64_connector");
+            stmt.execute("GRANT admin TO base64_connector");
+            stmt.execute("ALTER ROLE base64_connector SET bytea_output = 'base64'");
+            stmt.execute("CREATE TABLE IF NOT EXISTS sinkless_base64 (id INT PRIMARY KEY, name STRING NOT NULL)");
+            stmt.execute("UPSERT INTO sinkless_base64 VALUES (1, 'scanned')");
+        }
+        String url = cockroachdb.getJdbcUrl().replace("/postgres", "/" + DATABASE_NAME);
+        try (Connection session = DriverManager.getConnection(url, "base64_connector", "");
+                Statement stmt = session.createStatement();
+                ResultSet rs = stmt.executeQuery("SHOW bytea_output")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString(1)).as("A session of the connector's user should write BYTES as base64").isEqualTo("base64");
+        }
+
+        final Map<String, String> config = sinklessConfig();
+        config.put("database.user", "base64_connector");
+        config.put("database.password", "");
+        config.put("table.include.list", "public.sinkless_base64");
+        startTask(config);
+
+        final List<SourceRecord> allRecords = new ArrayList<>();
+        pollUntil(allRecords, 60, () -> countOp(allRecords, "r") >= 1);
+        assertThat(countOp(allRecords, "r")).as("The initial scan should deliver the row").isGreaterThanOrEqualTo(1L);
+
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("INSERT INTO sinkless_base64 VALUES (2, 'inserted')");
+        }
+
+        pollUntil(allRecords, 60, () -> countOp(allRecords, "c") >= 1);
+        assertThat(countOp(allRecords, "c")).as("The inserted row should arrive as a create").isGreaterThanOrEqualTo(1L);
+    }
+
     private static boolean isInsertedItem(SourceRecord record) {
         return record.topic().endsWith(".sinkless_items") && record.value() instanceof Struct
                 && ((Struct) record.value()).getStruct("after") != null
