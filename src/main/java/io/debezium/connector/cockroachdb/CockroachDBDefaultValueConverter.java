@@ -61,6 +61,10 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
     private final Map<String, Mapper> mappers = new HashMap<>();
 
     public CockroachDBDefaultValueConverter() {
+        this(new CockroachDBValueConverterProvider());
+    }
+
+    public CockroachDBDefaultValueConverter(CockroachDBValueConverterProvider valueConverterProvider) {
         register("BOOL", (c, v) -> Boolean.parseBoolean(v));
         register("BOOLEAN", (c, v) -> Boolean.parseBoolean(v));
 
@@ -132,12 +136,39 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("TIMETZ", zonedTimeMapper);
         register("TIME WITH TIME ZONE", zonedTimeMapper);
 
-        register("BYTEA", (c, v) -> v.getBytes());
-        register("BYTES", (c, v) -> v.getBytes());
-        register("BLOB", (c, v) -> v.getBytes());
+        // CockroachDB reports the default of a BYTES column as a hex literal, for example
+        // '\x0102':::BYTES. The default in the schema is that value in the form of the emitted
+        // values, which binary.handling.mode decides: bytes, or a base64 or hex string.
+        Mapper bytesMapper = (c, v) -> valueConverterProvider.encodeBinary(decodeHexLiteral(v));
+        register("BYTEA", bytesMapper);
+        register("BYTES", bytesMapper);
+        register("BLOB", bytesMapper);
 
         // pgvector-compatible VECTOR type (CockroachDB 24.2+): '[1.0,2.0,3.0]':::VECTOR
         register("VECTOR", (c, v) -> parseVector(v));
+    }
+
+    /**
+     * Decodes the hex literal of a BYTES default ({@code \x} followed by hex digits). Any other text
+     * is no value that the connector can tell, so the column gets no default in the schema.
+     */
+    static byte[] decodeHexLiteral(String literal) {
+        if (!literal.startsWith("\\x") || literal.length() % 2 != 0) {
+            throw new IllegalArgumentException("Not a hex literal");
+        }
+        byte[] bytes = new byte[(literal.length() - 2) / 2];
+        for (int i = 0; i < bytes.length; i++) {
+            bytes[i] = (byte) (hexDigit(literal.charAt(2 + i * 2)) * 16 + hexDigit(literal.charAt(3 + i * 2)));
+        }
+        return bytes;
+    }
+
+    private static int hexDigit(char c) {
+        int value = "0123456789abcdef".indexOf(Character.toLowerCase(c));
+        if (value < 0) {
+            throw new IllegalArgumentException("Not a hex literal");
+        }
+        return value;
     }
 
     static List<Double> parseVector(String literal) {

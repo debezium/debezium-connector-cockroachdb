@@ -47,7 +47,7 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
                 cdcSourceTaskContext.getConfig().getColumnFilter(),
                 new TableSchemaBuilder(
                         valueConverterProvider,
-                        new CockroachDBDefaultValueConverter(),
+                        new CockroachDBDefaultValueConverter(valueConverterProvider),
                         cdcSourceTaskContext.getConfig().schemaNameAdjuster(),
                         new CustomConverterRegistry(Collections.emptyList()),
                         cdcSourceTaskContext.getConfig().getSourceInfoStructMaker().schema(),

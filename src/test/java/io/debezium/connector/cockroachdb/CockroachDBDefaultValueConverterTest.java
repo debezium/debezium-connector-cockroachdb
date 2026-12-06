@@ -8,11 +8,13 @@ package io.debezium.connector.cockroachdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 
+import io.debezium.config.CommonConnectorConfig.BinaryHandlingMode;
 import io.debezium.relational.Column;
 import io.debezium.relational.ColumnEditor;
 
@@ -153,6 +155,49 @@ public class CockroachDBDefaultValueConverterTest {
         Column col = column("STRING[]");
         Optional<Object> parsed = converter.parseDefaultValue(col, "ARRAY['a','b']:::STRING[]");
         assertThat(parsed).isPresent();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Default of a BYTES column (debezium/dbz#3249): CockroachDB reports it as a hex
+    // literal. The default in the schema is that value in the form in which the connector emits
+    // the values of the column, which binary.handling.mode decides.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void shouldParseBytesDefaultAsTheBytesOfTheHexLiteral() {
+        for (String typeName : List.of("BYTES", "BYTEA", "BLOB")) {
+            Optional<Object> parsed = converter.parseDefaultValue(column(typeName), "'\\x0102ff':::BYTES");
+            assertThat(parsed).as(typeName).isPresent().get().isInstanceOf(ByteBuffer.class);
+            assertThat(((ByteBuffer) parsed.get()).array()).as(typeName).containsExactly(0x01, 0x02, 0xff);
+        }
+    }
+
+    @Test
+    public void shouldParseEmptyBytesDefault() {
+        Optional<Object> parsed = converter.parseDefaultValue(column("BYTES"), "'\\x':::BYTES");
+        assertThat(parsed).isPresent().get().isInstanceOf(ByteBuffer.class);
+        assertThat(((ByteBuffer) parsed.get()).array()).isEmpty();
+    }
+
+    @Test
+    public void shouldParseBytesDefaultAsTextWhenBinaryValuesAreEmittedAsText() {
+        Column col = column("BYTES");
+        assertThat(converterFor(BinaryHandlingMode.BASE64).parseDefaultValue(col, "'\\x0102ff':::BYTES")).contains("AQL/");
+        assertThat(converterFor(BinaryHandlingMode.BASE64_URL_SAFE).parseDefaultValue(col, "'\\x0102ff':::BYTES")).contains("AQL_");
+        assertThat(converterFor(BinaryHandlingMode.HEX).parseDefaultValue(col, "'\\x0102ff':::BYTES")).contains("0102ff");
+    }
+
+    @Test
+    public void shouldSkipBytesDefaultThatIsNoHexLiteral() {
+        Column col = column("BYTES");
+        assertThat(converter.parseDefaultValue(col, "'abc'")).isEmpty();
+        assertThat(converter.parseDefaultValue(col, "'\\x012':::BYTES")).isEmpty();
+        assertThat(converter.parseDefaultValue(col, "'\\xzz':::BYTES")).isEmpty();
+        assertThat(converter.parseDefaultValue(col, "gen_random_bytes(4)")).isEmpty();
+    }
+
+    private static CockroachDBDefaultValueConverter converterFor(BinaryHandlingMode mode) {
+        return new CockroachDBDefaultValueConverter(new CockroachDBValueConverterProvider(mode));
     }
 
     private static Column column(String typeName) {
