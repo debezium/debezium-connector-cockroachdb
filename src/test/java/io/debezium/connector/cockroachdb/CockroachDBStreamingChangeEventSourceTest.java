@@ -31,6 +31,7 @@ import org.mockito.InOrder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
 import io.debezium.data.Envelope;
 import io.debezium.relational.TableId;
@@ -483,6 +484,64 @@ public class CockroachDBStreamingChangeEventSourceTest {
 
     private static final String FLUSH_CONFIG = "{\"Flush\": {\"Messages\": 100, \"Frequency\": \"500ms\"}}";
 
+    // ---------------------------------------------------------------------------------------
+    // Names of the intermediate topics (debezium/dbz#3247)
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void namesTheTopicOfATableAsCockroachDBDoes() {
+        final CockroachDBStreamingChangeEventSource source = source(baseConfig().build());
+
+        assertThat(source.buildTopicName(new TableId("testdb", "public", "orders"))).isEqualTo("crdb.testdb.public.orders");
+        assertThat(source.buildTopicName(new TableId("testdb", "public", "Order Items"))).isEqualTo("crdb.testdb.public.Order_u0020_Items");
+        assertThat(source.buildTopicName(new TableId("testdb", "public", "t$dollar"))).isEqualTo("crdb.testdb.public.t_u0024_dollar");
+        assertThat(source.buildTopicName(new TableId("testdb", "my schema", "caf\u00e9"))).isEqualTo("crdb.testdb.my_u0020_schema.caf_u00e9_");
+        assertThat(source.buildTopicName(new TableId("testdb", "public", "events_u2024_archive")))
+                .isEqualTo("crdb.testdb.public.events_u005f__u0075__u0032__u0030__u0032__u0034__u005f_archive");
+        // Kafka accepts a dot, so CockroachDB leaves the dot of a name as it is.
+        assertThat(source.buildTopicName(new TableId("testdb", "public", "dotted.name"))).isEqualTo("crdb.testdb.public.dotted.name");
+    }
+
+    @Test
+    void namesTheTopicWithTheSinkTopicPrefixAsItIs() {
+        final Configuration config = baseConfig().with("cockroachdb.changefeed.sink.topic.prefix", "env-prod-").build();
+
+        assertThat(source(config).buildTopicName(new TableId("testdb", "public", "Order Items")))
+                .isEqualTo("env-prod-testdb.public.Order_u0020_Items");
+    }
+
+    @Test
+    void mapsEveryTopicToItsTable() {
+        final TableId orders = new TableId("testdb", "public", "orders");
+        final TableId items = new TableId("testdb", "public", "Order Items");
+
+        assertThat(source(baseConfig().build()).topicsOf(List.of(orders, items)))
+                .containsOnlyKeys("crdb.testdb.public.orders", "crdb.testdb.public.Order_u0020_Items")
+                .containsEntry("crdb.testdb.public.orders", orders)
+                .containsEntry("crdb.testdb.public.Order_u0020_Items", items);
+    }
+
+    @Test
+    void refusesTwoTablesWhoseTopicIsTheSameAfterTheCut() {
+        final String longName = "t".repeat(ChangefeedTopicName.MAX_LENGTH);
+        final List<TableId> tables = List.of(new TableId("testdb", "public", longName + "1"), new TableId("testdb", "public", longName + "2"));
+
+        assertThatThrownBy(() -> source(baseConfig().build()).topicsOf(tables))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("\"testdb\".\"public\".\"" + longName + "1\"")
+                .hasMessageContaining("\"testdb\".\"public\".\"" + longName + "2\"")
+                .hasMessageContaining("have the same changefeed topic '" + ("crdb.testdb.public." + longName).substring(0, ChangefeedTopicName.MAX_LENGTH) + "'");
+    }
+
+    @Test
+    void sinklessChangefeedHasNoTopicsThatCouldBeTheSame() {
+        final Configuration config = baseConfig().with("cockroachdb.changefeed.sink.type", "sinkless").build();
+        final String longName = "t".repeat(ChangefeedTopicName.MAX_LENGTH);
+        final List<TableId> tables = List.of(new TableId("testdb", "public", longName + "1"), new TableId("testdb", "public", longName + "2"));
+
+        assertThat(source(config).topicsOf(tables)).hasSize(1);
+    }
+
     private CockroachDBStreamingChangeEventSource source(Configuration config) {
         return new CockroachDBStreamingChangeEventSource(new CockroachDBConnectorConfig(config), null, null, null, null);
     }
@@ -766,6 +825,49 @@ public class CockroachDBStreamingChangeEventSourceTest {
                 + "TABLE prf1fdasbook.fdasbookdbo.\"order\" INTO 'kafka://k:9092?topic_prefix=x.' WITH OPTIONS (envelope = 'enriched')";
         assertThat(CockroachDBStreamingChangeEventSource.parseChangefeedTables(description))
                 .containsExactly("prf1fdasbook.fdasbookdbo.account", "prf1fdasbook.fdasbookdbo.order");
+    }
+
+    @Test
+    void findsTheEndOfTheTableListOutsideAQuotedName() {
+        // The name of the table has the word that ends the list of tables.
+        String description = "CREATE CHANGEFEED FOR TABLE demodb.public.\"Moved INTO Archive\", TABLE demodb.public.\"Waiting FOR Review\" "
+                + "INTO 'kafka://k:9092?topic_prefix=x.' WITH OPTIONS (envelope = 'enriched')";
+
+        assertThat(CockroachDBStreamingChangeEventSource.parseChangefeedTables(description))
+                .containsExactly("demodb.public.Moved INTO Archive", "demodb.public.Waiting FOR Review");
+        assertThat(CockroachDBStreamingChangeEventSource.descriptionCapturesTable(
+                description, new TableId("demodb", "public", "Moved INTO Archive"))).isTrue();
+        assertThat(CockroachDBStreamingChangeEventSource.descriptionCapturesTable(
+                description, new TableId("demodb", "public", "Moved"))).isFalse();
+    }
+
+    @Test
+    void writesTheTopicPrefixIntoTheSinkUriAsAUrlParameter() {
+        // CockroachDB reads the sink URI as a URL, so a plus sign in a parameter is a space, and an ampersand
+        // ends the parameter.
+        List<TableId> tables = List.of(new TableId("demodb", "public", "orders"));
+
+        assertThat(source(baseConfig().with("cockroachdb.changefeed.sink.topic.prefix", "dev+test.").build())
+                .buildSinkChangefeedQuery(tables, null, false)).contains("topic_prefix=dev%2Btest.'");
+        assertThat(source(baseConfig().with("cockroachdb.changefeed.sink.topic.prefix", "a b&c=d.").build())
+                .buildSinkChangefeedQuery(tables, null, false)).contains("topic_prefix=a+b%26c%3Dd.'");
+        assertThat(source(baseConfig().with("cockroachdb.changefeed.sink.topic.prefix", "it's.").build())
+                .buildSinkChangefeedQuery(tables, null, false)).contains("topic_prefix=it%27s.'");
+        // A prefix of letters, digits, dots, hyphens and underscores is written as before.
+        assertThat(source(baseConfig().with("cockroachdb.changefeed.sink.topic.prefix", "env-prod_2.crdb.").build())
+                .buildSinkChangefeedQuery(tables, null, false)).contains("topic_prefix=env-prod_2.crdb.'");
+    }
+
+    @Test
+    void findsTheTopicPrefixOfAJobInTheFormInWhichItIsWritten() {
+        String encoded = "CREATE CHANGEFEED FOR TABLE d.public.t INTO 'kafka://kafka:9092?topic_prefix=dev%2Btest.' WITH OPTIONS (envelope = 'enriched')";
+        // Written without encoding, CockroachDB reads the plus sign as a space: the topics of that changefeed
+        // have another prefix.
+        String raw = "CREATE CHANGEFEED FOR TABLE d.public.t INTO 'kafka://kafka:9092?topic_prefix=dev+test.' WITH OPTIONS (envelope = 'enriched')";
+
+        assertThat(CockroachDBStreamingChangeEventSource.descriptionHasTopicPrefix(encoded, "dev+test.")).isTrue();
+        assertThat(CockroachDBStreamingChangeEventSource.descriptionHasTopicPrefix(raw, "dev+test.")).isFalse();
+        assertThat(CockroachDBStreamingChangeEventSource.descriptionHasTopicPrefix(raw, "dev test.")).isTrue();
     }
 
     @Test

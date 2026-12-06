@@ -399,11 +399,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
 
             // Build topic-to-table mapping for all tables
             topicToTableMap.clear();
-            for (TableId table : tables) {
-                String topicName = buildTopicName(table);
-                topicToTableMap.put(topicName, table);
-                LOGGER.debug("Mapped topic {} -> table {}", topicName, table);
-            }
+            topicToTableMap.putAll(topicsOf(tables));
 
             // Create a single multi-table changefeed (if not already running). For sinkless mode
             // this is a no-op; the changefeed is created and streamed during consumption.
@@ -729,7 +725,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      */
     private boolean wasAddedSince(TableId table, CockroachDBOffsetContext offsetContext) {
         final Set<String> positions = offsetContext.getConsumerOffsets().keySet();
-        final String topicsOfThisConnector = resolveTopicPrefix() + config.getDatabaseName() + ".";
+        final String topicsOfThisConnector = ChangefeedTopicName.of(resolveTopicPrefix() + config.getDatabaseName()) + ".";
         final String positionsOfTheTable = buildTopicName(table) + ":";
         return positions.stream().anyMatch(key -> key.startsWith(topicsOfThisConnector))
                 && positions.stream().noneMatch(key -> key.startsWith(positionsOfTheTable));
@@ -1322,7 +1318,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         if (description == null) {
             return false;
         }
-        final String parameter = "topic_prefix=" + topicPrefix;
+        // In the form in which the connector writes it into the URI (see sinkUriParameter).
+        final String parameter = "topic_prefix=" + sinkUriParameter(topicPrefix);
         for (int start = description.indexOf(parameter); start >= 0; start = description.indexOf(parameter, start + 1)) {
             final int end = start + parameter.length();
             final boolean startsParameter = start > 0 && (description.charAt(start - 1) == '?' || description.charAt(start - 1) == '&');
@@ -1986,7 +1983,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         if (description == null) {
             return List.of();
         }
-        int start = description.indexOf("WITH OPTIONS (");
+        // After the list of tables: the name of a table can have these words as well.
+        int start = indexOutsideQuotedNames(description, "WITH OPTIONS (", 0);
         if (start < 0) {
             return List.of();
         }
@@ -3038,7 +3036,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         // full_table_name, CockroachDB names topics <prefix><database>.<schema>.<table>, which is
         // exactly what buildTopicName subscribes to.
         String separator = sinkUri.contains("?") ? "&" : "?";
-        sinkUri = sinkUri + separator + "topic_prefix=" + sanitizeLiteral(resolveTopicPrefix());
+        sinkUri = sinkUri + separator + "topic_prefix=" + sinkUriParameter(resolveTopicPrefix());
         query.append(" INTO '").append(sanitizeLiteral(sinkUri)).append("'");
 
         // full_table_name is kafka-specific: it drives the per-table topic naming the consumer
@@ -3281,11 +3279,46 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
 
     /**
      * Builds the topic name for a table: {@code <prefix><database>.<schema>.<table>}, where the
-     * prefix already carries its own separator (see {@link #resolveTopicPrefix()}). This must match
+     * prefix already carries its own separator (see {@link #resolveTopicPrefix()}), and where a character
+     * that Kafka does not accept in a topic name is escaped (see {@link ChangefeedTopicName}). This must match
      * the topic that CockroachDB produces for {@code topic_prefix=<prefix>} with {@code full_table_name}.
      */
-    private String buildTopicName(TableId table) {
-        return resolveTopicPrefix() + config.getDatabaseName() + "." + table.schema() + "." + table.table();
+    String buildTopicName(TableId table) {
+        return ChangefeedTopicName.of(resolveTopicPrefix() + config.getDatabaseName() + "." + table.schema() + "." + table.table());
+    }
+
+    /**
+     * Returns the table of every intermediate topic.
+     *
+     * <p>Two tables can have the same topic, because CockroachDB cuts a topic name of more than
+     * {@value ChangefeedTopicName#MAX_LENGTH} characters. CockroachDB then writes the events of both tables to
+     * the one topic, and the connector could not tell which of the two tables an event belongs to.</p>
+     */
+    Map<String, TableId> topicsOf(List<TableId> tables) {
+        final Map<String, TableId> topics = new HashMap<>();
+        for (TableId table : tables) {
+            final String topicName = buildTopicName(table);
+            final TableId other = topics.put(topicName, table);
+            if (other != null && !other.equals(table) && !config.isSinklessChangefeed()) {
+                throw new DebeziumException("The tables " + quoteTableId(other) + " and " + quoteTableId(table)
+                        + " have the same changefeed topic '" + topicName + "', so the connector could not tell their "
+                        + "events apart. CockroachDB names the topic of a table <topic prefix><database>.<schema>.<table> "
+                        + "and cuts a name of more than " + ChangefeedTopicName.MAX_LENGTH + " characters. Capture the two "
+                        + "tables with separate connectors, or with " + CockroachDBConnectorConfig.CHANGEFEED_SINK_TYPE.name()
+                        + "=sinkless.");
+            }
+            LOGGER.debug("Mapped topic {} -> table {}", topicName, table);
+        }
+        return topics;
+    }
+
+    /**
+     * A text as the value of a parameter of the sink URI. CockroachDB reads the URI as a URL: a plus sign in a
+     * parameter is a space, a percent sign begins an escape, and an ampersand ends the parameter. A text of
+     * letters, digits, dots, hyphens and underscores stays as it is.
+     */
+    private static String sinkUriParameter(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     /**
@@ -3332,9 +3365,10 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         if (description == null) {
             return List.of();
         }
+        // The name of a table can have the word that ends the list of tables.
         int forIdx = description.indexOf(" FOR ");
-        int intoIdx = description.indexOf(" INTO ");
-        if (forIdx < 0 || intoIdx < 0 || intoIdx <= forIdx) {
+        int intoIdx = forIdx < 0 ? -1 : indexOutsideQuotedNames(description, " INTO ", forIdx + 5);
+        if (forIdx < 0 || intoIdx < 0) {
             return List.of();
         }
         String tableList = description.substring(forIdx + 5, intoIdx);
@@ -3349,6 +3383,23 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             }
         }
         return tables;
+    }
+
+    /**
+     * The index of the first occurrence of a text that is no part of a quoted identifier, or -1. A quote
+     * inside a quoted identifier is doubled, which ends and begins the identifier without a character between.
+     */
+    private static int indexOutsideQuotedNames(String value, String text, int from) {
+        boolean quoted = false;
+        for (int i = from; i < value.length(); i++) {
+            if (value.charAt(i) == '"') {
+                quoted = !quoted;
+            }
+            else if (!quoted && value.startsWith(text, i)) {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static List<String> splitOutsideQuotes(String value, char delimiter) {
