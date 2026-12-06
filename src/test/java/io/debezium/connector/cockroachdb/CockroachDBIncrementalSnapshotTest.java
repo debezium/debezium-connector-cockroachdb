@@ -10,6 +10,7 @@ import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -352,6 +353,133 @@ public class CockroachDBIncrementalSnapshotTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // A table that gets another definition while its incremental snapshot runs
+    // (debezium/dbz#3259). A row that the snapshot has read and not emitted yet has its
+    // values in the order of the columns that the table had when the chunk was read.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void snapshotReadsTheChunkAgainWhenTheDefinitionOfItsTableHasChanged() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        // The snapshot has emitted the rows up to 2. The window of that chunk closes, and the snapshot reads
+        // the chunk with the rows 3 and 4. The signal that opens the window of that chunk has not arrived yet.
+        context.startNewChunk();
+        context.sendEvent(new Object[]{ "2" });
+        context.nextChunkPosition(new Object[]{ "2" });
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.processSchemaChange(null, offsets, NOTES);
+
+        // The chunk that it reads again starts where the chunk started whose rows it held, and the rows to
+        // emit are the ones of the second read.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+    }
+
+    @Test
+    public void snapshotThatHasEmittedNoRowSinceTheConnectorStartedReadsTheChunkAgainFromWhereItStarted() throws Exception {
+        // The offsets of a snapshot that had emitted the rows up to 40 when the connector stopped.
+        SignalBasedIncrementalSnapshotContext<TableId> stopped = new SignalBasedIncrementalSnapshotContext<>();
+        stopped.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        stopped.maximumKey(new Object[]{ "99" });
+        stopped.sendEvent(new Object[]{ "40" });
+        IncrementalSnapshotContext<TableId> context = SignalBasedIncrementalSnapshotContext.load(stopped.store(new HashMap<>()));
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        // The connector starts, and the snapshot reads the chunk after row 40.
+        snapshot.nextChunkHas(41L, 42L);
+        snapshot.init(null, offsets);
+
+        snapshot.nextChunkHas(41L, 42L);
+        snapshot.processSchemaChange(null, offsets, NOTES);
+
+        // Not from the start of the table: the rows up to 40 are not to be read again, although the snapshot
+        // has emitted no row since the connector started.
+        assertThat(snapshot.startsOfChunks).containsExactly("40", "40");
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+    }
+
+    @Test
+    public void snapshotReadsTheFirstChunkOfTheNextTableAgainFromTheStartOfThatTable() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.accounts", "testdb.public.notes"), List.of(), "");
+        // The last chunk of the table before ended at row 9. The read after it finds no more rows of that
+        // table and goes on to the first chunk of the next one.
+        context.startNewChunk();
+        context.sendEvent(new Object[]{ "9" });
+        context.nextChunkPosition(new Object[]{ "9" });
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkIsOfTheNextTable(1L, 2L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        snapshot.nextChunkHas(1L, 2L);
+        snapshot.processSchemaChange(null, offsets, NOTES);
+
+        assertThat(snapshot.startsOfChunks).containsExactly("start", "start");
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+    }
+
+    @Test
+    public void snapshotReadsTheChunkAgainAlsoWhenItsWindowIsOpen() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        context.openWindow(context.currentChunkId());
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.hasRead(1L);
+
+        snapshot.processSchemaChange(null, offsetsWith(context), NOTES);
+
+        assertThat(snapshot.rowsToEmit()).isZero();
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+        assertThat(context.deduplicationNeeded()).isFalse();
+    }
+
+    @Test
+    public void snapshotWithoutRowsToEmitReadsNoChunkAgain() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.nextChunkPosition(new Object[]{ "4" });
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+
+        snapshot.processSchemaChange(null, offsetsWith(context), NOTES);
+
+        // The next chunk is read with the definition that the table has by then.
+        assertThat(snapshot.chunksRead).isZero();
+        assertThat(context.chunkEndPosititon()).containsExactly("4");
+    }
+
+    @Test
+    public void snapshotKeepsItsRowsWhenTheDefinitionOfAnotherTableHasChanged() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.hasRead(1L);
+
+        snapshot.processSchemaChange(null, offsetsWith(context), new TableId("testdb", "public", "accounts"));
+        snapshot.processSchemaChange(null, offsetsWith(context), null);
+
+        assertThat(snapshot.rowsToEmit()).isEqualTo(1);
+        assertThat(snapshot.chunksRead).isZero();
+    }
+
+    @Test
+    public void changedDefinitionWithoutASnapshotIsIgnored() throws Exception {
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+
+        snapshot.processSchemaChange(null, offsetsWith(new SignalBasedIncrementalSnapshotContext<>()), NOTES);
+
+        assertThat(snapshot.chunksRead).isZero();
+    }
+
+    // ---------------------------------------------------------------------------------------
     // A row that changes while the snapshot holds it (debezium/dbz#3260). CockroachDB orders the
     // events of one row and not the events of different rows, so the signal that opens the window of a chunk
     // can arrive after a change of a row of that chunk, and after the signal that closes the window.
@@ -417,6 +545,9 @@ public class CockroachDBIncrementalSnapshotTest {
 
         private int chunksRead;
         private long[] nextChunk = new long[0];
+        private boolean nextChunkIsOfTheNextTable;
+        /** Where each chunk started that was read: the last row of the chunk before it, or "start". */
+        private final List<String> startsOfChunks = new ArrayList<>();
 
         @SuppressWarnings("unchecked")
         SnapshotUnderTest(CockroachDBConnectorConfig config) {
@@ -429,11 +560,20 @@ public class CockroachDBIncrementalSnapshotTest {
         }
 
         void hasRead(long id) {
-            window.put(keyOf(id), new Object[]{ id, "text" });
+            window.put(keyOf(id), new Object[]{ id, "text", chunksRead });
+        }
+
+        int rowsToEmit() {
+            return window.size();
         }
 
         List<Long> keysToEmit() {
             return window.keySet().stream().map(key -> key.getInt64("id")).collect(Collectors.toList());
+        }
+
+        /** For each row to emit, the number of the read of a chunk that returned it. */
+        List<Object> readsOfRowsToEmit() {
+            return window.values().stream().map(row -> row[2]).collect(Collectors.toList());
         }
 
         /** The rows that the next read of a chunk returns. */
@@ -441,12 +581,25 @@ public class CockroachDBIncrementalSnapshotTest {
             nextChunk = ids;
         }
 
+        /** The next read finds no more rows of the table and returns these rows of the next one. */
+        void nextChunkIsOfTheNextTable(long... ids) {
+            nextChunkIsOfTheNextTable = true;
+            nextChunk = ids;
+        }
+
         @Override
         void readRowsOfChunk(CockroachDBPartition partition, OffsetContext offsetContext) {
             chunksRead++;
             context.startNewChunk();
+            if (nextChunkIsOfTheNextTable) {
+                context.nextDataCollection();
+                nextChunkIsOfTheNextTable = false;
+            }
+            final Object[] start = context.chunkEndPosititon();
+            startsOfChunks.add(start == null ? "start" : String.valueOf(start[0]));
             for (long id : nextChunk) {
                 hasRead(id);
+                context.nextChunkPosition(new Object[]{ String.valueOf(id) });
             }
             nextChunk = new long[0];
         }

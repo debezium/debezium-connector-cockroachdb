@@ -83,6 +83,16 @@ public class CockroachDBConnection extends JdbcConnection {
             + "AND a.attgenerated = 'v' AND a.attnum > 0 AND NOT a.attisdropped";
 
     /**
+     * The columns of a table: also the ones that CockroachDB hides, and not a column that a statement is
+     * dropping, which CockroachDB lists no longer from the start of the statement.
+     */
+    private static final String COLUMNS_QUERY = "SELECT a.attname FROM pg_catalog.pg_attribute a "
+            + "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+            + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            + "WHERE n.nspname = ? AND c.relname = ? AND c.relkind = 'r' "
+            + "AND a.attnum > 0 AND NOT a.attisdropped";
+
+    /**
      * The shard column of a hash-sharded primary key. The primary index has the columns that CockroachDB adds
      * in front of the declared primary key: the columns by which the table is partitioned, such as the region
      * of a {@code REGIONAL BY ROW} table, and after them the shard column. So the shard column is the last
@@ -323,12 +333,16 @@ public class CockroachDBConnection extends JdbcConnection {
      * {@link CockroachDBChunkQueryBuilder}). The values of the row are the ones that the connector reads from
      * a changefeed event of the same row, so both give the same record. A column that bounds the chunks has
      * both forms as a {@link SnapshotKeyValue}: the record has its value, and the next chunk query its text.
+     * <p>The row has a place for every column of the table, also for a column that the query did not return:
+     * a chunk query leaves out a column that the table has lost since the connector read its definition, and
+     * the record of the row has the fields of that definition.
      */
     @Override
     public Object[] rowToArray(Table table, ResultSet rs, ColumnUtils.ColumnArray columnArray) throws SQLException {
         final Column[] columns = columnArray.getColumns();
-        final boolean[] changefeedValue = changefeedValues(rs, columnArray);
-        final Object[] row = new Object[columnArray.getGreatestColumnPosition()];
+        final ResultForm form = resultForm(table, rs, columnArray);
+        final boolean[] changefeedValue = form.changefeedValue;
+        final Object[] row = new Object[form.rowSize];
         final ObjectNode image = CHANGEFEED_VALUES.createObjectNode();
         final List<Column> imageColumns = new ArrayList<>(columns.length);
         for (int i = 0; i < columns.length; i++) {
@@ -357,7 +371,7 @@ public class CockroachDBConnection extends JdbcConnection {
         return row;
     }
 
-    private boolean[] changefeedValues(ResultSet rs, ColumnUtils.ColumnArray columnArray) throws SQLException {
+    private ResultForm resultForm(Table table, ResultSet rs, ColumnUtils.ColumnArray columnArray) throws SQLException {
         ResultForm form = resultForm;
         // The rows of one result come with the same column array.
         if (form == null || form.columnArray != columnArray) {
@@ -366,10 +380,14 @@ public class CockroachDBConnection extends JdbcConnection {
             for (int i = 0; i < changefeedValue.length; i++) {
                 changefeedValue[i] = CHANGEFEED_VALUE_TYPE.equalsIgnoreCase(metaData.getColumnTypeName(i + 1));
             }
-            form = new ResultForm(columnArray, changefeedValue);
+            int rowSize = columnArray.getGreatestColumnPosition();
+            for (Column column : table.columns()) {
+                rowSize = Math.max(rowSize, column.position());
+            }
+            form = new ResultForm(columnArray, changefeedValue, rowSize);
             resultForm = form;
         }
-        return form.changefeedValue;
+        return form;
     }
 
     /**
@@ -598,6 +616,20 @@ public class CockroachDBConnection extends JdbcConnection {
         }, CockroachDBConnection::names);
     }
 
+    /**
+     * Reads the names of the columns that a table has now. They can be fewer than the columns of the table
+     * definition that the connector has: the connector reads a definition again when an event differs from it,
+     * and a table can lose a column without an event.
+     *
+     * @return the names, or no name for a table that does not exist
+     */
+    public Set<String> readColumnNames(TableId tableId) throws SQLException {
+        return prepareQueryAndMap(COLUMNS_QUERY, statement -> {
+            statement.setString(1, tableId.schema());
+            statement.setString(2, tableId.table());
+        }, CockroachDBConnection::names);
+    }
+
     private static Set<String> names(ResultSet rs) throws SQLException {
         final Set<String> names = new LinkedHashSet<>();
         while (rs.next()) {
@@ -673,15 +705,20 @@ public class CockroachDBConnection extends JdbcConnection {
                 || sqlState.startsWith(CONNECTION_EXCEPTION_CLASS_PREFIX);
     }
 
-    /** The columns of a result, and which of them have the form of a changefeed event. */
+    /**
+     * The columns of a result, which of them have the form of a changefeed event, and the size of a row: the
+     * greatest position of a column of the result or of the table.
+     */
     private static final class ResultForm {
 
         private final ColumnUtils.ColumnArray columnArray;
         private final boolean[] changefeedValue;
+        private final int rowSize;
 
-        private ResultForm(ColumnUtils.ColumnArray columnArray, boolean[] changefeedValue) {
+        private ResultForm(ColumnUtils.ColumnArray columnArray, boolean[] changefeedValue, int rowSize) {
             this.columnArray = columnArray;
             this.changefeedValue = changefeedValue;
+            this.rowSize = rowSize;
         }
     }
 }
