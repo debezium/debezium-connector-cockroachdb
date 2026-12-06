@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
@@ -26,7 +27,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -38,6 +41,9 @@ import io.debezium.connector.cockroachdb.SnapshotKeyValue;
 import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.data.ValueWrapper;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
+import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
+import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotContext;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -631,6 +637,175 @@ public class CockroachDBConnectionTest {
         verify(connections.get(0)).close();
         assertThat(chunkQueries.connection()).isSameAs(connections.get(1));
         assertThat(sessions.get(1)).containsExactly("SET TIME ZONE 'Asia/Kolkata'", "SET bytea_output = 'base64'", CHUNK_QUERY_SESSION);
+    }
+
+    @Test
+    public void statementOfALostConnectionIsPreparedAgain() throws Exception {
+        // The incremental snapshot writes its window signals with a statement that the connection keeps prepared.
+        final List<Connection> connections = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(config, connectionsThatRecord(new ArrayList<>(), connections, prepared), false);
+        final String insert = "INSERT INTO \"signals\" VALUES (?, ?, ?)";
+        snapshot.prepareUpdate(insert, null);
+        snapshot.prepareUpdate(insert, null);
+        assertThat(prepared).hasSize(1);
+        verify(prepared.get(0), times(2)).execute();
+
+        // The driver closes a connection that failed, and a statement of that connection fails from then on.
+        when(connections.get(0).isClosed()).thenReturn(true);
+        when(prepared.get(0).execute()).thenThrow(new SQLException("This connection has been closed.", "08003"));
+
+        snapshot.prepareUpdate(insert, null);
+
+        assertThat(connections).hasSize(2);
+        assertThat(prepared).hasSize(2);
+        verify(prepared.get(1)).execute();
+        verify(connections.get(1)).prepareStatement(insert);
+    }
+
+    @Test
+    public void snapshotQueryThatLosesItsConnectionRunsAgain() throws Exception {
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), new ArrayList<>(), new ArrayList<>()), true);
+        final AtomicInteger attempts = new AtomicInteger();
+
+        final String rows = snapshot.withRetries(() -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new SQLException("An I/O error occurred while sending to the backend.", "08006");
+            }
+            return "rows";
+        });
+
+        assertThat(rows).isEqualTo("rows");
+        assertThat(attempts).hasValue(2);
+    }
+
+    @Test
+    public void snapshotQueryRunsAgainWhenCockroachDBAsksTheClientToRetry() throws Exception {
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), new ArrayList<>(), new ArrayList<>()), true);
+        final AtomicInteger attempts = new AtomicInteger();
+
+        final String rows = snapshot.withRetries(() -> {
+            if (attempts.incrementAndGet() < 3) {
+                throw new SQLException("restart transaction: TransactionRetryWithProtoRefreshError: ReadWithinUncertaintyIntervalError", "40001");
+            }
+            return "rows";
+        });
+
+        assertThat(rows).isEqualTo("rows");
+        assertThat(attempts).hasValue(3);
+    }
+
+    @Test
+    public void snapshotQueryThatFailsForAnotherReasonDoesNotRunAgain() throws Exception {
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), new ArrayList<>(), new ArrayList<>()), true);
+        final AtomicInteger attempts = new AtomicInteger();
+        final SQLException failure = new SQLException("column \"note\" does not exist", "42703");
+
+        assertThatThrownBy(() -> snapshot.withRetries(() -> {
+            attempts.incrementAndGet();
+            throw failure;
+        })).isSameAs(failure);
+
+        assertThat(attempts).hasValue(1);
+    }
+
+    @Test
+    public void snapshotQueryGivesUpAfterTheRetriesOfAConnection() throws Exception {
+        // connection.max.retries has the default of three.
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), new ArrayList<>(), new ArrayList<>()), true);
+        final List<SQLException> failures = new ArrayList<>();
+
+        assertThatThrownBy(() -> snapshot.withRetries(() -> {
+            failures.add(new SQLException("server is shutting down", "57P01"));
+            throw failures.get(failures.size() - 1);
+        })).isSameAs(failures.get(3));
+
+        assertThat(failures).hasSize(4);
+    }
+
+    @Test
+    public void maximumKeyQueryThatLosesItsConnectionRunsAgainOnANewOne() throws Exception {
+        final List<List<String>> sessions = new ArrayList<>();
+        final List<Connection> connections = new ArrayList<>();
+        final JdbcConnection.ConnectionFactory recording = connectionsThatRecord(sessions, connections, new ArrayList<>());
+        final String query = "SELECT chunk.\"id\"::STRING AS \"id\" FROM (SELECT \"id\" FROM \"payments\" ORDER BY \"id\" DESC LIMIT 1) AS chunk";
+        final ResultSet row = mock(ResultSet.class);
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(), jdbcConfig -> {
+            final Connection jdbcConnection = recording.connect(jdbcConfig);
+            final Statement statement = jdbcConnection.createStatement();
+            if (connections.size() == 1) {
+                // The driver closes the connection when the query fails with an I/O error.
+                when(statement.executeQuery(query)).thenAnswer(invocation -> {
+                    when(jdbcConnection.isClosed()).thenReturn(true);
+                    throw new SQLException("An I/O error occurred while sending to the backend.", "08006");
+                });
+            }
+            else {
+                when(statement.executeQuery(query)).thenReturn(row);
+            }
+            return jdbcConnection;
+        }, true);
+
+        final ResultSet result = snapshot.queryAndMap(query, rs -> rs);
+
+        assertThat(result).isSameAs(row);
+        assertThat(connections).hasSize(2);
+        assertThat(sessions.get(1)).containsExactly(CHUNK_QUERY_SESSION);
+    }
+
+    @Test
+    public void chunkQueryThatLosesItsConnectionRunsAgainOnANewOne() throws Exception {
+        final List<List<String>> sessions = new ArrayList<>();
+        final List<Connection> connections = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying, connectionsThatRecord(sessions, connections, prepared), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.nextChunkPosition(new Object[]{ "41" });
+        context.maximumKey(new Object[]{ "99" });
+        final Table table = payments();
+        final String sql = queries.buildChunkQuery(context, table, Optional.empty());
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, sql);
+        // The driver closes the connection when the query fails with an I/O error.
+        when(prepared.get(0).executeQuery()).thenAnswer(invocation -> {
+            when(connections.get(0).isClosed()).thenReturn(true);
+            throw new SQLException("An I/O error occurred while sending to the backend.", "08006");
+        });
+        final ResultSet rows = statement.executeQuery();
+
+        assertThat(connections).hasSize(2);
+        assertThat(sessions.get(1)).containsExactly(CHUNK_QUERY_SESSION);
+        assertThat(prepared).hasSize(2);
+        verify(connections.get(1)).prepareStatement(sql);
+        // The statement for the new connection has the bounds of the chunk again.
+        verify(prepared.get(1)).setObject(1, "41", Types.OTHER);
+        verify(prepared.get(1)).setObject(2, "99", Types.OTHER);
+        assertThat(rows).isSameAs(prepared.get(1).executeQuery());
+        statement.close();
+        verify(prepared.get(1)).close();
+    }
+
+    @Test
+    public void chunkQueryThatFailsForAnotherReasonFailsTheChunk() throws Exception {
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying, connectionsThatRecord(new ArrayList<>(), new ArrayList<>(), prepared), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        final Table table = payments();
+        final SQLException failure = new SQLException("column \"note\" does not exist", "42703");
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, queries.buildChunkQuery(context, table, Optional.empty()));
+        when(prepared.get(0).executeQuery()).thenThrow(failure);
+
+        assertThatThrownBy(statement::executeQuery).isSameAs(failure);
+        assertThat(prepared).hasSize(1);
     }
 
     private static CockroachDBConnectorConfig configThatRetriesAtOnce() {
