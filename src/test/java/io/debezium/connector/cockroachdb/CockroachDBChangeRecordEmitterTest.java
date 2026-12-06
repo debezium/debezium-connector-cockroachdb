@@ -299,6 +299,17 @@ public class CockroachDBChangeRecordEmitterTest {
         assertThat(emitted.asText()).isEqualTo("{\"role\":\"admin\"}");
     }
 
+    @Test
+    public void jsonbValueNestedMoreThanAThousandLevelsIsEmittedAsItsJsonText() throws Exception {
+        // CockroachDB stores and emits a JSONB value of any depth (debezium/dbz#3250).
+        String arrays = "[".repeat(5_000) + "]".repeat(5_000);
+        JsonNode node = ChangefeedJsonMapper.create().readTree("{\"doc\": " + arrays + "}");
+
+        Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(node, List.of(column("doc", "JSONB", Types.OTHER)));
+
+        assertThat(values[0]).isEqualTo(arrays);
+    }
+
     // ---------------------------------------------------------------------------------------
     // Type names and the default locale (debezium/dbz#3251): the name of a column type
     // is matched in upper case. In Turkish the upper case of "i" is a dotted capital, so with
