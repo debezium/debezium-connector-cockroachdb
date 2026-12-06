@@ -249,6 +249,57 @@ public class CockroachDBChangeRecordEmitterTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // JSONB values (debezium/dbz#3248): a changefeed writes a JSONB value into the event
+    // as JSON, so a JSONB string arrives as a JSON string. The emitted value is the JSON text
+    // of the JSONB value. For a string that is the text with its quotes and escapes, as for
+    // every other kind of JSONB value, and as an incremental snapshot reads it.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void jsonbValuesAreEmittedAsTheirJsonText() throws Exception {
+        JsonNode node = ChangefeedJsonMapper.create().readTree("{"
+                + "\"text\": \"abc\", "
+                + "\"object\": {\"a\": 1}, "
+                + "\"number\": 1.50, "
+                + "\"bool\": true, "
+                + "\"array\": [1, \"x\"], "
+                + "\"empty\": \"\", "
+                + "\"escapes\": \"line\\nbreak \\\"quoted\\\"\"}");
+        List<Column> columns = List.of(
+                column("text", "JSONB", Types.OTHER),
+                column("object", "JSONB", Types.OTHER),
+                column("number", "JSONB", Types.OTHER),
+                column("bool", "JSONB", Types.OTHER),
+                column("array", "JSONB", Types.OTHER),
+                column("empty", "JSON", Types.OTHER),
+                column("escapes", "JSONB", Types.OTHER));
+
+        Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(node, columns);
+
+        assertThat(values[0]).isEqualTo("\"abc\"");
+        assertThat(values[1]).isEqualTo("{\"a\":1}");
+        assertThat(values[2]).isEqualTo("1.50");
+        assertThat(values[3]).isEqualTo("true");
+        assertThat(values[4]).isEqualTo("[1,\"x\"]");
+        assertThat(values[5]).isEqualTo("\"\"");
+        assertThat(values[6]).isEqualTo("\"line\\nbreak \\\"quoted\\\"\"");
+    }
+
+    @Test
+    public void jsonbStringWhoseTextIsJsonStaysAString() throws Exception {
+        // The JSONB string "{\"role\":\"admin\"}" is a string, not an object. Without its quotes
+        // a consumer that parses the field would read an object.
+        JsonNode node = ChangefeedJsonMapper.create().readTree("{\"doc\": \"{\\\"role\\\":\\\"admin\\\"}\"}");
+
+        Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(node, List.of(column("doc", "JSONB", Types.OTHER)));
+
+        assertThat(values[0]).isEqualTo("\"{\\\"role\\\":\\\"admin\\\"}\"");
+        JsonNode emitted = new ObjectMapper().readTree((String) values[0]);
+        assertThat(emitted.isTextual()).isTrue();
+        assertThat(emitted.asText()).isEqualTo("{\"role\":\"admin\"}");
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Type names and the default locale (debezium/dbz#3251): the name of a column type
     // is matched in upper case. In Turkish the upper case of "i" is a dotted capital, so with
     // the default locale of such a JVM "decimal", "timestamp", "time" or "int8" matched nothing.
@@ -276,5 +327,16 @@ public class CockroachDBChangeRecordEmitterTest {
         finally {
             Locale.setDefault(original);
         }
+    }
+
+    @Test
+    public void stringColumnsKeepTheirTextUnquoted() throws Exception {
+        JsonNode node = ChangefeedJsonMapper.create().readTree("{\"s\": \"abc\", \"u\": \"f47ac10b-58cc-4372-a567-0e02b2c3d479\"}");
+
+        Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(node,
+                List.of(column("s", "STRING", Types.VARCHAR), column("u", "UUID", Types.OTHER)));
+
+        assertThat(values[0]).isEqualTo("abc");
+        assertThat(values[1]).isEqualTo("f47ac10b-58cc-4372-a567-0e02b2c3d479");
     }
 }

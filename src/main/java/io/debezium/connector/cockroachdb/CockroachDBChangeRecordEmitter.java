@@ -219,8 +219,14 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
                 return CockroachDBTemporalConversions.normalizeZonedTime(node.asText());
             case "DATE":
                 return parseDateDays(node.asText());
+            case "JSON":
+            case "JSONB":
+                // The event carries a JSONB value as JSON, and the field holds the JSON text of the
+                // value. For a JSONB string that is the string with its quotes and escapes: without
+                // them the text is no JSON, or it is the JSON of another value.
+                return node.toString();
             default:
-                // STRING, TEXT, VARCHAR, JSON, JSONB, UUID, INET, INTERVAL,
+                // STRING, TEXT, VARCHAR, UUID, INET, INTERVAL,
                 // ENUM, arrays, GEOGRAPHY, GEOMETRY, VECTOR
                 if (node.isTextual()) {
                     return node.asText();
