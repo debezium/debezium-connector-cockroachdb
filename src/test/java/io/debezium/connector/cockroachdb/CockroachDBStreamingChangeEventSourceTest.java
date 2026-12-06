@@ -871,6 +871,32 @@ public class CockroachDBStreamingChangeEventSourceTest {
     }
 
     @Test
+    void readsTheColumnsOfAMessageKeyWithAndWithoutItsSchema() throws Exception {
+        // The keys of CockroachDB v25.4 for the enriched envelope, with and without the schema property.
+        JsonNode withSchema = MAPPER.readTree("{\"payload\": {\"id\": 7}, \"schema\": {\"fields\": [{\"field\": \"id\", "
+                + "\"optional\": false, \"type\": \"int64\"}], \"name\": \"orders.key\", \"optional\": false, \"type\": \"struct\"}}");
+        JsonNode plain = MAPPER.readTree("{\"id\": 7}");
+
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(withSchema)).isEqualTo(plain);
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(plain)).isSameAs(plain);
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(null)).isNull();
+    }
+
+    @Test
+    void readsTheMessageKeyOfATableWithAKeyColumnNamedPayload() throws Exception {
+        // CREATE TABLE messages (payload INT8 PRIMARY KEY, v STRING)
+        JsonNode plain = MAPPER.readTree("{\"payload\": 5}");
+        JsonNode withSchema = MAPPER.readTree("{\"payload\": {\"payload\": 5}, \"schema\": {\"fields\": [{\"field\": \"payload\", "
+                + "\"optional\": false, \"type\": \"int64\"}], \"name\": \"messages.key\", \"optional\": false, \"type\": \"struct\"}}");
+        // CREATE TABLE documents (payload STRING, schema STRING, PRIMARY KEY (payload, schema))
+        JsonNode both = MAPPER.readTree("{\"payload\": \"a\", \"schema\": \"b\"}");
+
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(plain)).isSameAs(plain);
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(withSchema)).isEqualTo(plain);
+        assertThat(CockroachDBStreamingChangeEventSource.columnsOfMessageKey(both)).isSameAs(both);
+    }
+
+    @Test
     void quotesStructuredIdentifierComponentsAndEscapesEmbeddedQuotes() {
         TableId table = new TableId("test.db", "stock-trading", "ord\"er");
 

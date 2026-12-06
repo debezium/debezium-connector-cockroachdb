@@ -189,6 +189,11 @@ public class CockroachDBChangeRecordEmitterTest {
     }
 
     private static CockroachDBChangeRecordEmitter emitter(Table table, JsonNode keyNode) {
+        return emitter(table, Envelope.Operation.DELETE, null, null, keyNode);
+    }
+
+    private static CockroachDBChangeRecordEmitter emitter(Table table, Envelope.Operation operation, JsonNode afterNode, JsonNode beforeNode,
+                                                          JsonNode keyNode) {
         Configuration config = Configuration.create()
                 .with("database.hostname", "localhost")
                 .with("database.port", "26257")
@@ -201,7 +206,7 @@ public class CockroachDBChangeRecordEmitterTest {
         CockroachDBOffsetContext offsetContext = new CockroachDBOffsetContext(connectorConfig);
         return new CockroachDBChangeRecordEmitter(
                 new CockroachDBPartition("test"), offsetContext, Clock.system(),
-                connectorConfig, table, Envelope.Operation.DELETE, null, null, keyNode);
+                connectorConfig, table, operation, afterNode, beforeNode, keyNode);
     }
 
     // ---------------------------------------------------------------------------------------
@@ -349,5 +354,115 @@ public class CockroachDBChangeRecordEmitterTest {
 
         assertThat(values[0]).isEqualTo("abc");
         assertThat(values[1]).isEqualTo("f47ac10b-58cc-4372-a567-0e02b2c3d479");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Virtual column in the primary key (debezium/dbz#3246): a row image does not
+    // carry a virtual computed column, and the changefeed message key carries every column of
+    // the primary key. Without the value from the message key a create or an update had a
+    // record key with null in it, and a delete without a before image the key of the row.
+    // The key and the row images are as CockroachDB v25.4 emits them for
+    // PRIMARY KEY (lname, a) with lname AS (lower(name)) VIRTUAL.
+    // ---------------------------------------------------------------------------------------
+
+    private static Table people() {
+        return Table.editor()
+                .tableId(new TableId("demodb", "public", "people"))
+                .addColumn(Column.editor().name("a").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("name").type("STRING").jdbcType(Types.VARCHAR).optional(true).create())
+                .addColumn(Column.editor().name("lname").type("STRING").jdbcType(Types.VARCHAR).optional(false).create())
+                .setPrimaryKeyNames("lname", "a")
+                .create();
+    }
+
+    @Test
+    public void primaryKeyColumnThatTheRowImageLacksComesFromTheMessageKey() throws Exception {
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode key = mapper.readTree("{\"lname\": \"ann\", \"a\": 1}");
+        JsonNode after = mapper.readTree("{\"a\": 1, \"name\": \"Ann\"}");
+
+        Object[] values = emitter(people(), Envelope.Operation.CREATE, after, null, key).getNewColumnValues();
+
+        assertThat(values).containsExactly(1L, "Ann", "ann");
+    }
+
+    @Test
+    public void beforeImageIsCompletedFromTheMessageKeyAsWell() throws Exception {
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode key = mapper.readTree("{\"lname\": \"ann\", \"a\": 1}");
+        JsonNode before = mapper.readTree("{\"a\": 1, \"name\": \"Ann\"}");
+        JsonNode after = mapper.readTree("{\"a\": 1, \"name\": \"ANN\"}");
+
+        CockroachDBChangeRecordEmitter emitter = emitter(people(), Envelope.Operation.UPDATE, after, before, key);
+
+        assertThat(emitter.getOldColumnValues()).containsExactly(1L, "Ann", "ann");
+        assertThat(emitter.getNewColumnValues()).containsExactly(1L, "ANN", "ann");
+    }
+
+    @Test
+    public void eventOfAChangefeedThatSetsVirtualColumnsToNullHasNoValueForAVirtualKeyColumn() throws Exception {
+        // The event of CockroachDB v25.4 with virtual_columns = 'null': the row carries the column as null,
+        // and the message key leaves it out. The connector refuses the option for such a table when it starts.
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode key = mapper.readTree("{\"a\": 1}");
+        JsonNode after = mapper.readTree("{\"a\": 1, \"lname\": null, \"name\": \"Ann\"}");
+
+        Object[] values = emitter(people(), Envelope.Operation.CREATE, after, null, key).getNewColumnValues();
+
+        assertThat(values).containsExactly(1L, "Ann", null);
+    }
+
+    @Test
+    public void arrayMessageKeyIsReadByTheColumnsOfThePrimaryIndex() throws Exception {
+        // The key of the wrapped envelope for PRIMARY KEY (id) USING HASH is [shard, id], in the order of the
+        // primary index. The table of the connector has no shard column, and its record key is (id).
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode key = CockroachDBChangeRecordEmitter.keyByColumnName(mapper.readTree("[11, \"eb646131-90f5-4788-a8f6-8698fb6431fd\"]"),
+                List.of("crdb_internal_id_shard_16", "id"));
+
+        assertThat(key).isEqualTo(mapper.readTree("{\"crdb_internal_id_shard_16\": 11, \"id\": \"eb646131-90f5-4788-a8f6-8698fb6431fd\"}"));
+        Object[] oldValues = emitter(table(), key).getOldColumnValues();
+        assertThat(oldValues).isNotNull();
+        assertThat(oldValues[0]).isEqualTo("eb646131-90f5-4788-a8f6-8698fb6431fd");
+    }
+
+    @Test
+    public void messageKeyThatIsNoArrayOfTheKeyColumnsStaysAsItIs() throws Exception {
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode named = mapper.readTree("{\"id\": 7}");
+        JsonNode other = mapper.readTree("[11, 7, 3]");
+
+        assertThat(CockroachDBChangeRecordEmitter.keyByColumnName(named, List.of("crdb_internal_id_shard_16", "id"))).isSameAs(named);
+        assertThat(CockroachDBChangeRecordEmitter.keyByColumnName(other, List.of("crdb_internal_id_shard_16", "id"))).isSameAs(other);
+        assertThat(CockroachDBChangeRecordEmitter.keyByColumnName(null, List.of("id"))).isNull();
+    }
+
+    @Test
+    public void arrayMessageKeyOfAnotherLengthThanTheRecordKeyIsNotReadByPosition() throws Exception {
+        // Read by position, the shard value would be taken for the id.
+        JsonNode key = ChangefeedJsonMapper.create().readTree("[11, \"eb646131-90f5-4788-a8f6-8698fb6431fd\"]");
+
+        assertThat(emitter(table(), key).getOldColumnValues()).isNull();
+    }
+
+    @Test
+    public void onlyPrimaryKeyColumnsComeFromTheMessageKey() throws Exception {
+        ObjectMapper mapper = ChangefeedJsonMapper.create();
+        JsonNode key = mapper.readTree("{\"lname\": \"ann\", \"a\": 1, \"name\": \"no key column\"}");
+        JsonNode after = mapper.readTree("{\"a\": 1, \"lname\": \"from the row\", \"name\": null}");
+
+        Object[] values = emitter(people(), Envelope.Operation.CREATE, after, null, key).getNewColumnValues();
+
+        // The value of the row image stays, and a column outside the primary key stays null.
+        assertThat(values).containsExactly(1L, null, "from the row");
+    }
+
+    @Test
+    public void rowImageStaysAsItIsWithoutAMessageKey() throws Exception {
+        JsonNode after = ChangefeedJsonMapper.create().readTree("{\"a\": 1, \"name\": \"Ann\"}");
+
+        Object[] values = emitter(people(), Envelope.Operation.CREATE, after, null, null).getNewColumnValues();
+
+        assertThat(values).containsExactly(1L, "Ann", null);
     }
 }
