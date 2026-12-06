@@ -63,6 +63,15 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
      */
     private Object[] startOfHeldChunk;
 
+    /** The table of the chunk whose rows the snapshot holds. */
+    private DataCollection<TableId> tableOfHeldChunk;
+
+    /**
+     * Whether the connector has started a changefeed that does not start at a cursor of the offsets since the
+     * snapshot has read the chunk that it holds (see {@link #changefeedStartedWithoutCursor}).
+     */
+    private volatile boolean heldChunkIsOlderThanChangefeed;
+
     public CockroachDBSignalBasedIncrementalSnapshotChangeEventSource(
                                                                       RelationalDatabaseConnectorConfig config,
                                                                       JdbcConnection jdbcConnection,
@@ -331,16 +340,21 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
      * row then as well, which loses nothing: the change has the values of the row, and every later change
      * follows it.
      * <p>The read also keeps where the chunk started, which is from where the snapshot reads the chunk again
-     * when the definition of the table changes (see {@link #processSchemaChange}).
+     * when the definition of the table changes (see {@link #processSchemaChange}), and when the window of the
+     * chunk has not closed by the next read (see {@link #goBackToAChunkWhoseWindowHasNotClosed}).
      */
     @Override
     protected void readChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        if (context != null && context.snapshotRunning() && !context.isSnapshotPaused()) {
+            goBackToAChunkWhoseWindowHasNotClosed();
+        }
         final DataCollection<TableId> table = context != null ? context.currentDataCollectionId() : null;
         final Object[] end = context != null ? context.chunkEndPosititon() : null;
         readRowsOfChunk(partition, offsetContext);
         if (context != null && !window.isEmpty()) {
             // A read that finds no more rows of a table goes on to the first chunk of the next table.
             startOfHeldChunk = context.currentDataCollectionId() == table ? end : null;
+            tableOfHeldChunk = context.currentDataCollectionId();
             context.openWindow(context.currentChunkId());
         }
     }
@@ -348,6 +362,64 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
     /** Reads a chunk as the incremental snapshot of every connector does. */
     void readRowsOfChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
         super.readChunk(partition, offsetContext);
+    }
+
+    /**
+     * Goes back to the start of the chunk that the snapshot holds, before a read that would go on with the
+     * chunk after it, when the window of that chunk has not closed. The snapshot drops the rows of the chunk,
+     * and the read that follows reads the chunk again.
+     * <p>The snapshot reads the next chunk when the window of a chunk closes, so it holds no rows at a read.
+     * There are two exceptions:
+     * <ul>
+     * <li>The connector has started a changefeed that does not deliver the signals of the chunk (see
+     * {@link #changefeedStartedWithoutCursor}). Changes can have dropped every row of the chunk by then.</li>
+     * <li>A snapshot that was paused resumes before the signal has arrived that closes the window of its
+     * chunk. A read of the next chunk would add its rows to the rows that the snapshot holds, and
+     * {@link #startOfHeldChunk} would be the start of the second chunk only: a read from there, after a
+     * change of the definition of the table or after a changefeed without a cursor, would leave out the
+     * first chunk. The signals of the chunk that the snapshot drops are ignored when they arrive.</li>
+     * </ul>
+     */
+    private void goBackToAChunkWhoseWindowHasNotClosed() {
+        // The signals of the read that follows are changes for every changefeed that the connector has started.
+        final boolean olderThanChangefeed = heldChunkIsOlderThanChangefeed;
+        heldChunkIsOlderThanChangefeed = false;
+        if (!olderThanChangefeed && window.isEmpty()) {
+            return;
+        }
+        final TableId tableId = context.currentDataCollectionId().getId();
+        if (olderThanChangefeed) {
+            LOGGER.info("The connector has started a changefeed that does not start at a cursor of the offsets, and the incremental "
+                    + "snapshot of table {} had read a chunk before. That changefeed does not deliver the signals of the chunk, so "
+                    + "the snapshot reads the chunk again.", tableId);
+        }
+        else {
+            LOGGER.info("The incremental snapshot of table {} holds {} row(s) of a chunk whose window has not closed. The "
+                    + "snapshot reads that chunk again.", tableId, window.size());
+        }
+        final Object[] start = startOfHeldChunk;
+        final boolean holdsChunkOfTheTable = tableOfHeldChunk == context.currentDataCollectionId();
+        window.clear();
+        // This closes the window and goes back to the last row that the snapshot has emitted. The start of
+        // the chunk that the snapshot held is a row of the table of that chunk, so the read starts there only
+        // when the snapshot still reads that table.
+        context.revertChunk();
+        if (holdsChunkOfTheTable) {
+            context.nextChunkPosition(start);
+        }
+    }
+
+    /**
+     * Emits the rows of the chunk whose window has closed. A changefeed has delivered the signal that closes
+     * the window, so the snapshot goes on with the next chunk also when the connector has started a changefeed
+     * without a cursor of the offsets since it has read the chunk (see {@link #changefeedStartedWithoutCursor}):
+     * that was another changefeed than the one of the signal table, or the signals were written after its
+     * start.
+     */
+    @Override
+    protected void sendWindowEvents(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        heldChunkIsOlderThanChangefeed = false;
+        super.sendWindowEvents(partition, offsetContext);
     }
 
     /**
@@ -379,6 +451,49 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
         context.revertChunk();
         context.nextChunkPosition(start);
         readChunk(partition, offsetContext);
+    }
+
+    /**
+     * The connector has started a changefeed that does not start at a cursor of the offsets: it starts with an
+     * initial scan as of the current time, or at the current time. The signals of the chunk that the snapshot
+     * holds were written before that, so for this changefeed they are rows of the scan or no events at all,
+     * and the window of the chunk would never close: the snapshot would read no row after it. A connector that
+     * starts with the offsets of a record from before the first resolved timestamp of its changefeed is in
+     * this place, because the snapshot reads its next chunk before the connector starts to stream. So is one
+     * whose changefeed has failed at its cursor and gets a new one with an initial scan.
+     * <p>The snapshot reads that chunk again at the next resolved timestamp (see
+     * {@link #resolvedTimestampArrived}), unless the signal that closes its window arrives before: the
+     * connector can have more than one changefeed, and the one that has started is not always the one of the
+     * signal table.
+     */
+    void changefeedStartedWithoutCursor() {
+        heldChunkIsOlderThanChangefeed = context != null && context.snapshotRunning();
+    }
+
+    /**
+     * Reads the chunk again that the snapshot had read before the connector started a changefeed without a
+     * cursor of the offsets (see {@link #changefeedStartedWithoutCursor}), from where that chunk started. The
+     * signals of this read are changes for that changefeed. The snapshot drops the rows that it held, and it
+     * emits the rows of a chunk when the window of the chunk closes, so no row is emitted twice.
+     * <p>The connector calls this at every resolved timestamp. The first one of a sinkless changefeed with an
+     * initial scan follows the scan: before it, the rows of the scan would drop the rows of the chunk again.
+     * With a Kafka sink, a resolved timestamp of another topic can arrive before the rows of the scan of the
+     * table, which then take the place of the rows of the chunk. A snapshot that is paused reads its chunk
+     * again when it resumes (see {@link #goBackToAChunkWhoseWindowHasNotClosed}).
+     */
+    @SuppressWarnings("unchecked")
+    void resolvedTimestampArrived(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        if (!heldChunkIsOlderThanChangefeed) {
+            return;
+        }
+        context = (IncrementalSnapshotContext<TableId>) offsetContext.getIncrementalSnapshotContext();
+        if (context == null || !context.snapshotRunning()) {
+            heldChunkIsOlderThanChangefeed = false;
+            return;
+        }
+        if (!context.isSnapshotPaused()) {
+            readChunk(partition, offsetContext);
+        }
     }
 
     @Override

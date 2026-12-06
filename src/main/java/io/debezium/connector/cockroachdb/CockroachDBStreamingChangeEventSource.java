@@ -957,6 +957,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         LOGGER.debug("Changefeed query: {}", query);
         try {
             stmt.execute(query);
+            if (!hasPriorOffset || !isTimestampCursor(cursor)) {
+                changefeedStartedWithoutCursor();
+            }
             recordCreatedJobId(stmt, tables);
             recordScanTimestamp(tables, startCursor);
             recordScanAtStart(tables, isInitialScan(config.getInitialScanForSnapshotMode(hasPriorOffset)));
@@ -971,6 +974,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             String recoveryQuery = buildSinkChangefeedQuery(tables, recoveryCursor, false);
             LOGGER.debug("Invalid-cursor recovery changefeed query: {}", recoveryQuery);
             stmt.execute(recoveryQuery);
+            changefeedStartedWithoutCursor();
             recordCreatedJobId(stmt, tables);
             recordScanTimestamp(tables, recoveryCursor);
             recordScanAtStart(tables, isInitialScan(config.getInitialScanForSnapshotMode(false)));
@@ -1777,6 +1781,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     void createChangefeedWithInitialScan(List<TableId> tables, CockroachDBOffsetContext offsetContext) throws SQLException {
         try (Statement stmt = jobConnection().createStatement()) {
             createScanningChangefeed(stmt, tables, CockroachDBConnection.clusterTimestamp(stmt.getConnection()));
+            // The failed changefeed has delivered nothing since its cursor, and this scan starts at the current time.
+            changefeedStartedWithoutCursor();
             LOGGER.info("Created changefeed for tables: {}", tables);
         }
         // Until the scan is through, the stored cursor stays behind it. The other tables can be ahead of the
@@ -2491,6 +2497,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         LOGGER.debug("Sinkless changefeed query: {}", query);
         try {
             final ResultSet rs = stmt.executeQuery(query);
+            if (!hasPriorOffset || !isTimestampCursor(cursor)) {
+                changefeedStartedWithoutCursor();
+            }
             recordScanTimestamp(tables, startCursor);
             return rs;
         }
@@ -2505,6 +2514,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             String recoveryQuery = buildSinklessChangefeedQuery(tables, recoveryCursor, false);
             LOGGER.debug("Invalid-cursor recovery sinkless query: {}", recoveryQuery);
             final ResultSet rs = stmt.executeQuery(recoveryQuery);
+            changefeedStartedWithoutCursor();
             recordScanTimestamp(tables, recoveryCursor);
             return rs;
         }
@@ -2771,6 +2781,13 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                     LOGGER.debug("Received resolved timestamp: {}, cursor set to {}", resolvedTs, cursor);
                 }
                 offsetContext.setTimestamp(parseResolvedTimestamp(resolvedTs));
+
+                // A chunk that the incremental snapshot had read before a changefeed without a cursor started
+                // is read again now (see changefeedStartedWithoutCursor).
+                final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = incrementalSnapshot();
+                if (snapshot != null) {
+                    snapshot.resolvedTimestampArrived(currentPartition, offsetContext);
+                }
 
                 // Dispatch heartbeat to commit the advanced offset
                 dispatcher.dispatchHeartbeatEventAlsoToIncrementalSnapshot(currentPartition, offsetContext);
@@ -3951,6 +3968,31 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         if (snapshot != null) {
             snapshot.processSchemaChange(currentPartition, offsetContext, table);
         }
+    }
+
+    /**
+     * Tells the incremental snapshot that the connector has started a changefeed that does not start at a
+     * cursor of the offsets: one without a cursor, or the one that takes the place of a changefeed that failed
+     * at its cursor, whose scan starts at the current time. Such a changefeed does not deliver the signals of
+     * a chunk that the snapshot has read before, so the snapshot reads that chunk again at the next resolved
+     * timestamp (see
+     * {@link CockroachDBSignalBasedIncrementalSnapshotChangeEventSource#changefeedStartedWithoutCursor}).
+     */
+    private void changefeedStartedWithoutCursor() {
+        final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = incrementalSnapshot();
+        if (snapshot != null) {
+            snapshot.changefeedStartedWithoutCursor();
+        }
+    }
+
+    /** The incremental snapshot of the connector, or {@code null} for a connector that has none. */
+    private CockroachDBSignalBasedIncrementalSnapshotChangeEventSource incrementalSnapshot() {
+        final IncrementalSnapshotChangeEventSource<CockroachDBPartition, TableId> snapshot = dispatcher != null
+                ? dispatcher.getIncrementalSnapshotChangeEventSource()
+                : null;
+        return snapshot instanceof CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
+                ? (CockroachDBSignalBasedIncrementalSnapshotChangeEventSource) snapshot
+                : null;
     }
 
     /**

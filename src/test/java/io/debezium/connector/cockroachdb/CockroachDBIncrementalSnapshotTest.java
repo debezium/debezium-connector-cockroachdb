@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
@@ -558,6 +559,200 @@ public class CockroachDBIncrementalSnapshotTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // A changefeed that does not start at a cursor of the offsets while the snapshot holds a
+    // chunk (debezium/dbz#3262). The signals of that chunk were written before the changefeed
+    // started, so it does not deliver them, and the window of the chunk would never close.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void snapshotReadsTheChunkAgainThatItHadReadBeforeAChangefeedWithoutACursorStarted() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = snapshotThatHasEmittedTheRowsUpTo2();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        final String chunkBefore = context.currentChunkId();
+
+        snapshot.changefeedStartedWithoutCursor();
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        // The chunk that it reads again starts where the chunk started whose rows it held, and it has
+        // other signals than that chunk.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+        assertThat(context.currentChunkId()).isNotEqualTo(chunkBefore);
+        assertThat(context.deduplicationNeeded()).isTrue();
+
+        // The next resolved timestamp finds the chunk of the second read.
+        snapshot.resolvedTimestampArrived(null, offsets);
+        assertThat(snapshot.chunksRead).isEqualTo(2);
+    }
+
+    @Test
+    public void snapshotReadsTheChunkAgainAlsoWhenChangesHaveDroppedAllOfItsRows() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = snapshotThatHasEmittedTheRowsUpTo2();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        // The rows of an initial scan are such changes.
+        snapshot.changeHasDropped(3L);
+        snapshot.changeHasDropped(4L);
+
+        snapshot.changefeedStartedWithoutCursor();
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        // The window of the chunk was open, and no signal would have closed it.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+    }
+
+    @Test
+    public void snapshotKeepsTheChunkThatItHasReadAfterTheChangefeedStarted() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = snapshotThatHasEmittedTheRowsUpTo2();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        snapshot.changefeedStartedWithoutCursor();
+        // Another changefeed, which the connector has not started again, delivers the signals of the chunk.
+        // Changes have dropped its rows. Its window closes, and the snapshot reads the next chunk.
+        snapshot.changeHasDropped(3L);
+        snapshot.changeHasDropped(4L);
+        snapshot.nextChunkHas(5L, 6L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "4");
+        assertThat(snapshot.keysToEmit()).containsExactly(5L, 6L);
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+    }
+
+    @Test
+    public void snapshotThatStartsAfterTheChangefeedReadsNoChunkAgain() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.changefeedStartedWithoutCursor();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        snapshot.nextChunkHas(1L, 2L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+        assertThat(snapshot.keysToEmit()).containsExactly(1L, 2L);
+    }
+
+    @Test
+    public void snapshotThatIsPausedReadsItsChunkAgainWhenItResumes() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = snapshotThatHasEmittedTheRowsUpTo2();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        snapshot.changefeedStartedWithoutCursor();
+        context.pauseSnapshot();
+
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        // A snapshot that is paused reads no chunk.
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.resumeSnapshot(null, offsets);
+
+        // It drops the rows that it held, and the chunk that it reads starts where their chunk started.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+
+        // The next resolved timestamp finds the chunk of that read.
+        snapshot.resolvedTimestampArrived(null, offsets);
+        assertThat(snapshot.chunksRead).isEqualTo(2);
+    }
+
+    @Test
+    public void snapshotThatResumesWithRowsOfAChunkReadsThatChunkAgain() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = snapshotThatHasEmittedTheRowsUpTo2();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        // The signal that closes the window of the chunk has not arrived when the snapshot pauses and resumes.
+        context.pauseSnapshot();
+
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.resumeSnapshot(null, offsets);
+
+        // A read of the next chunk would add its rows to the rows that the snapshot holds, and the snapshot
+        // would know the start of the second chunk only.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+        assertThat(snapshot.readsOfRowsToEmit()).containsExactly(2, 2);
+    }
+
+    @Test
+    public void snapshotReadsTheChunkAgainFromItsStartWhenAChangeHasDroppedTheLastRowBeforeIt() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        // The chunk before ended with row 2, and a change has dropped that row: row 1 is the last one that the
+        // snapshot has emitted.
+        context.sendEvent(new Object[]{ "1" });
+        context.nextChunkPosition(new Object[]{ "2" });
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        snapshot.changefeedStartedWithoutCursor();
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "2");
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+    }
+
+    @Test
+    public void snapshotReadsAnotherTableThanTheOneOfItsChunkFromWhereTheSnapshotOfThatTableIs() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.accounts", "testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        context.sendEvent(new Object[]{ "2" });
+        context.nextChunkPosition(new Object[]{ "2" });
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        snapshot.changefeedStartedWithoutCursor();
+        // The snapshot has gone on to the next table, of which it has read no row.
+        snapshot.goesOnToTheNextTable();
+
+        snapshot.nextChunkHas(1L, 2L);
+        snapshot.resolvedTimestampArrived(null, offsets);
+
+        // The start of the chunk that it held is a row of the table before.
+        assertThat(snapshot.startsOfChunks).containsExactly("2", "start");
+        assertThat(snapshot.keysToEmit()).containsExactly(1L, 2L);
+    }
+
+    private static SignalBasedIncrementalSnapshotContext<TableId> snapshotThatHasEmittedTheRowsUpTo2() {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        context.sendEvent(new Object[]{ "2" });
+        context.nextChunkPosition(new Object[]{ "2" });
+        return context;
+    }
+
+    // ---------------------------------------------------------------------------------------
     // A row that changes while the snapshot holds it (debezium/dbz#3260). CockroachDB orders the
     // events of one row and not the events of different rows, so the signal that opens the window of a chunk
     // can arrive after a change of a row of that chunk, and after the signal that closes the window.
@@ -943,7 +1138,8 @@ public class CockroachDBIncrementalSnapshotTest {
         @SuppressWarnings("unchecked")
         SnapshotUnderTest(CockroachDBConnectorConfig config, Table... tables) {
             super(config, connectionOf(config), mock(EventDispatcher.class), schemaWith(tables), Clock.system(),
-                    mock(SnapshotProgressListener.class), mock(DataChangeEventListener.class), mock(NotificationService.class), List.of(NOTES));
+                    mock(SnapshotProgressListener.class), mock(DataChangeEventListener.class), mock(NotificationService.class, RETURNS_DEEP_STUBS),
+                    List.of(NOTES));
         }
 
         private static CockroachDBConnection connectionOf(CockroachDBConnectorConfig config) {
@@ -971,6 +1167,17 @@ public class CockroachDBIncrementalSnapshotTest {
 
         int rowsToEmit() {
             return window.size();
+        }
+
+        /** A change of the row has arrived while the window of its chunk was open. */
+        void changeHasDropped(long id) {
+            window.remove(keyOf(id));
+        }
+
+        /** The snapshot of the table ends without a read, and the next table is the one of the snapshot. */
+        void goesOnToTheNextTable() {
+            window.clear();
+            context.nextDataCollection();
         }
 
         List<Long> keysToEmit() {

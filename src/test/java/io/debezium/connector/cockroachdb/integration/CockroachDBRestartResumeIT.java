@@ -48,6 +48,7 @@ import org.testcontainers.kafka.ConfluentKafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
+import io.debezium.connector.cockroachdb.CockroachDBSignalBasedIncrementalSnapshotChangeEventSource;
 import io.debezium.junit.logging.LogInterceptor;
 
 /**
@@ -849,6 +850,109 @@ public class CockroachDBRestartResumeIT {
         assertThat(pipeline.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
     }
 
+    /**
+     * An incremental snapshot continues when the changefeed that a restart creates fails at its cursor and a
+     * changefeed with an initial scan takes its place (debezium/dbz#3262). The snapshot reads its next chunk when
+     * the connector starts. The changefeed that fails delivers nothing, and the scan of the one that replaces it
+     * starts later than that read: the signals of the chunk are rows of the scan and no changes, so the window
+     * of the chunk would never close, and the snapshot would read no row after it.
+     */
+    @Test
+    public void shouldContinueAnIncrementalSnapshotWhenAScanReplacesTheChangefeedOfTheRestart() throws Exception {
+        final int rows = 12;
+        String database = "snapshotrescan_testdb";
+        String table = database + ".public.rescan_rows";
+        Map<String, String> config = baseConfig(kafka.getBootstrapServers().replaceFirst("^PLAINTEXT://", ""));
+        config.put("name", "snapshotrescan-test");
+        config.put("database.server.name", "snapshotrescan-test");
+        config.put("topic.prefix", "snapshotrescan-test");
+        config.put("database.dbname", database);
+        config.put("snapshot.mode", "when_needed");
+        config.put("heartbeat.interval.ms", "1000");
+        config.put("table.include.list", "public.rescan_signal,public.rescan_rows");
+        config.put("signal.data.collection", database + ".public.rescan_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        config.put("cockroachdb.changefeed.enriched.properties", "source,schema");
+
+        String adminUrl = cockroachdb.getJdbcUrl().replace("/postgres", "/defaultdb");
+        try (Connection db = DriverManager.getConnection(adminUrl, cockroachdb.getUsername(), cockroachdb.getPassword());
+                Statement stmt = db.createStatement()) {
+            stmt.execute("CREATE DATABASE IF NOT EXISTS " + database);
+            stmt.execute("CREATE TABLE " + table + " (id INT8 PRIMARY KEY, name STRING NOT NULL)");
+            stmt.execute("INSERT INTO " + table + " SELECT i, 'name-' || i::STRING FROM generate_series(1, " + rows + ") AS g(i)");
+            stmt.execute("CREATE TABLE " + database + ".public.rescan_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        }
+        AtomicReference<Map<String, Object>> persistedOffset = new AtomicReference<>(null);
+
+        // --- Run 1 starts the snapshot after a resolved timestamp, and stops after the record of row 3. ---
+        task1 = new CockroachDBConnectorTask();
+        task1.initialize(contextReturning(persistedOffset));
+        startTask(task1, config);
+        List<SourceRecord> firstRun = new ArrayList<>();
+        for (int i = 0; i < 120 && firstRun.stream().noneMatch(record -> hasResolvedCursor(record.sourceOffset())); i++) {
+            firstRun.addAll(poll(task1));
+            Thread.sleep(1000);
+        }
+        assertThat(firstRun).as("Run 1 should emit a record with a resolved timestamp in its offsets")
+                .anyMatch(record -> hasResolvedCursor(record.sourceOffset()));
+        try (Connection db = DriverManager.getConnection(adminUrl, cockroachdb.getUsername(), cockroachdb.getPassword());
+                Statement stmt = db.createStatement()) {
+            stmt.execute("INSERT INTO " + database + ".public.rescan_signal VALUES ('snapshot-1', 'execute-snapshot', "
+                    + "'{\"data-collections\": [\"" + table + "\"], \"type\": \"incremental\"}')");
+        }
+        for (int i = 0; i < 120 && IncrementalSnapshotRecords.ids(firstRun, "rescan_rows").size() < 3; i++) {
+            firstRun.addAll(poll(task1));
+            Thread.sleep(1000);
+        }
+        assertThat(IncrementalSnapshotRecords.ids(firstRun, "rescan_rows")).as("Rows of the snapshot in run 1").startsWith(1L, 2L, 3L);
+        task1.stop();
+        task1 = null;
+        persistedOffset.set(new HashMap<>(firstRun.get(IncrementalSnapshotRecords.indexOf(firstRun, "rescan_rows", 3)).sourceOffset()));
+        assertThat(hasResolvedCursor(persistedOffset.get())).as("The offsets of the record of row 3 should have a resolved timestamp").isTrue();
+
+        // --- CockroachDB drops the changes since the stored cursor. ---
+        List<String> changes = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            changes.add("UPDATE " + table + " SET name = 'version " + i + "' WHERE id = 1");
+        }
+        letTheStoredCursorExpire(config.get("topic.prefix"), table, String.valueOf(persistedOffset.get().get("offset.cursor")), changes);
+
+        // --- Run 2: the changefeed at the stored cursor fails, a scan takes its place, and the snapshot goes on. ---
+        LogInterceptor pipeline = new LogInterceptor("io.debezium.pipeline");
+        LogInterceptor snapshot = new LogInterceptor(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        String finished = "incremental snapshotting of table '" + table + "' finished";
+        task2 = new CockroachDBConnectorTask();
+        task2.initialize(contextReturning(persistedOffset));
+        startTask(task2, config);
+        List<SourceRecord> secondRun = new ArrayList<>();
+        for (int i = 0; i < 180 && !pipeline.containsMessage(finished); i++) {
+            secondRun.addAll(poll(task2));
+            Thread.sleep(1000);
+        }
+        // The rows of the last chunk are emitted before the query that finds no more rows.
+        for (int i = 0; i < 3; i++) {
+            secondRun.addAll(poll(task2));
+            Thread.sleep(1000);
+        }
+
+        assertThat(pipeline.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        assertThat(snapshot.containsMessage("The connector has started a changefeed that does not start at a cursor of the offsets"))
+                .as("The snapshot has read the chunk again that it had read before the scan").isTrue();
+        assertThat(pipeline.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
+        // The connector reads the resolved timestamp of one topic and the rows of the scan in another topic in
+        // no fixed order. Rows of the scan that arrive after the snapshot has read the rows 4 and 5 again take
+        // the place of these two rows of the snapshot.
+        List<Long> ofTheSnapshot = IncrementalSnapshotRecords.ids(secondRun, "rescan_rows");
+        assertThat(ofTheSnapshot).as("Rows of the snapshot after the restart").doesNotHaveDuplicates()
+                .isSubsetOf(LongStream.rangeClosed(4, rows).boxed().toList())
+                .endsWith(LongStream.rangeClosed(6, rows).boxed().toArray(Long[]::new));
+        Set<Long> withARecord = new HashSet<>(ofTheSnapshot);
+        secondRun.stream()
+                .filter(record -> record.topic().endsWith(".rescan_rows") && record.value() instanceof Struct value && value.getStruct("after") != null)
+                .forEach(record -> withARecord.add(((Struct) record.value()).getStruct("after").getInt64("id")));
+        assertThat(withARecord).as("Rows with a record after the restart").containsAll(LongStream.rangeClosed(4, rows).boxed().toList());
+    }
+
     @Test
     public void shouldStopWhenCockroachDbNoLongerHasTheChangesSinceTheStoredCursor() throws Exception {
         Map<String, String> config = expiredCursorConfig("expired-cursor-test", "expired_cursor_testdb", "initial");
@@ -918,13 +1022,29 @@ public class CockroachDBRestartResumeIT {
         assertThat(hasResolvedCursor(persistedOffset.get())).as("Run 1 should leave an offset with a resolved timestamp").isTrue();
         task1.stop();
         task1 = null;
-        String storedCursor = String.valueOf(persistedOffset.get().get("offset.cursor"));
 
+        List<String> changes = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            changes.add("UPDATE " + table + " SET name = 'version " + i + "' WHERE id = 1");
+        }
+        changes.add("DELETE FROM " + table + " WHERE id = 1");
+        changes.add("INSERT INTO " + table + " VALUES (2, 'after the stored cursor')");
+        letTheStoredCursorExpire(config.get("topic.prefix"), table, String.valueOf(persistedOffset.get().get("offset.cursor")), changes);
+        return persistedOffset;
+    }
+
+    /**
+     * Lets the garbage collection of CockroachDB pass the stored cursor for a table. A running changefeed
+     * protects its changes from the garbage collection, so the changefeed with the topic prefix is canceled
+     * first. The changes leave versions of rows that the garbage collection removes.
+     */
+    private void letTheStoredCursorExpire(String topicPrefix, String table, String storedCursor, List<String> changes) throws Exception {
+        String adminUrl = cockroachdb.getJdbcUrl().replace("/postgres", "/defaultdb");
         try (Connection db = DriverManager.getConnection(adminUrl, cockroachdb.getUsername(), cockroachdb.getPassword());
                 Statement stmt = db.createStatement()) {
             String job;
             try (var rs = stmt.executeQuery("SELECT job_id::STRING FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' "
-                    + "AND description LIKE '%topic_prefix=" + config.get("topic.prefix") + ".''%'")) {
+                    + "AND description LIKE '%topic_prefix=" + topicPrefix + ".''%'")) {
                 assertThat(rs.next()).as("changefeed of run 1").isTrue();
                 job = rs.getString(1);
             }
@@ -936,11 +1056,9 @@ public class CockroachDBRestartResumeIT {
             waitForJobStatus(stmt, job, "reverting", "canceled");
 
             stmt.execute("ALTER TABLE " + table + " CONFIGURE ZONE USING gc.ttlseconds = 1");
-            for (int i = 0; i < 20; i++) {
-                stmt.execute("UPDATE " + table + " SET name = 'version " + i + "' WHERE id = 1");
+            for (String change : changes) {
+                stmt.execute(change);
             }
-            stmt.execute("DELETE FROM " + table + " WHERE id = 1");
-            stmt.execute("INSERT INTO " + table + " VALUES (2, 'after the stored cursor')");
             try {
                 // Later versions ask for this before they run the function below.
                 stmt.execute("SET allow_unsafe_internals = true");
@@ -966,7 +1084,6 @@ public class CockroachDBRestartResumeIT {
             stmt.execute("RESET CLUSTER SETTING jobs.registry.interval.cancel");
             assertThat(expired).as("The garbage collection should pass the stored cursor " + storedCursor).isTrue();
         }
-        return persistedOffset;
     }
 
     private static String messagesOf(Throwable failure) {
@@ -991,7 +1108,7 @@ public class CockroachDBRestartResumeIT {
         throw new AssertionError("Changefeed job " + jobId + " is '" + status + "', expected one of " + List.of(expected));
     }
 
-    private static boolean hasResolvedCursor(Map<String, Object> offset) {
+    private static boolean hasResolvedCursor(Map<String, ?> offset) {
         return offset != null && String.valueOf(offset.get("offset.cursor")).matches("\\d+\\.\\d+");
     }
 
