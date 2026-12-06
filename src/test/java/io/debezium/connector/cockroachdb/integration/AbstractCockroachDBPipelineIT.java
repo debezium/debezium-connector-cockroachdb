@@ -61,8 +61,13 @@ public abstract class AbstractCockroachDBPipelineIT {
             .withNetwork(NETWORK)
             .withNetworkAliases("kafka");
 
+    /**
+     * A single node as the container starts it by default, with a region in addition: a database needs one
+     * for a {@code REGIONAL BY ROW} table.
+     */
     @Container
     protected static final CockroachContainer cockroachdb = new CockroachContainer(CockroachDBTestImage.NAME)
+            .withCommand("start-single-node --insecure --locality=region=us-east1")
             .withNetwork(NETWORK)
             .withNetworkAliases("cockroachdb");
 
