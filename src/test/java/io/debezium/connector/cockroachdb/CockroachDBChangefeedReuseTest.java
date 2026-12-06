@@ -7,12 +7,15 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.same;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -32,6 +35,7 @@ import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -1380,6 +1384,69 @@ public class CockroachDBChangefeedReuseTest {
 
     private static JsonNode insertAt(String timestamp) throws Exception {
         return new ObjectMapper().readTree("{\"after\":{\"id\":1},\"op\":\"c\",\"source\":{\"ts_hlc\":\"" + timestamp + "\"}}");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // An incremental snapshot and a changefeed that does not start at a cursor of the offsets
+    // (debezium/dbz#3262). Such a changefeed does not deliver the signals of a chunk that the
+    // snapshot has read before it started, so the snapshot reads that chunk again.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void tellsTheIncrementalSnapshotAboutAChangefeedWithoutACursorAndAboutTheResolvedTimestampsAfterIt() throws Exception {
+        final EventDispatcher<CockroachDBPartition, TableId> dispatcher = dispatcher();
+        final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        final Statement cluster = clusterListing("1795243641446371339.0000000000", new String[][]{ { "public", "acct" } });
+        final CockroachDBOffsetContext offsets = offsetsAt(null);
+        final CockroachDBStreamingChangeEventSource source = source(Map.of(), dispatcher);
+
+        source.createChangefeeds(connectionFor(cluster), List.of(ACCT), offsets, false);
+        verify(snapshot).changefeedStartedWithoutCursor();
+
+        source.processChangefeedEvent(null, "{\"resolved\":\"1795243660000000000.0000000000\"}", ACCT, offsets);
+
+        // Before the heartbeat, whose offsets then have what the snapshot has read.
+        final InOrder order = inOrder(snapshot, dispatcher);
+        order.verify(snapshot).resolvedTimestampArrived(any(), same(offsets));
+        order.verify(dispatcher).dispatchHeartbeatEventAlsoToIncrementalSnapshot(any(), any());
+    }
+
+    @Test
+    void doesNotTellTheIncrementalSnapshotAboutAChangefeedThatStartsAtTheStoredCursor() throws Exception {
+        final EventDispatcher<CockroachDBPartition, TableId> dispatcher = dispatcher();
+        final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        final Statement cluster = clusterListing("1795243641446371339.0000000000", new String[][]{ { "public", "acct" } });
+        final CockroachDBOffsetContext offsets = offsetsAt("1795243650000000000.0000000000");
+        final CockroachDBStreamingChangeEventSource source = source(Map.of(), dispatcher);
+
+        // This changefeed delivers the signals that were written since the cursor.
+        source.createChangefeeds(connectionFor(cluster), List.of(ACCT), offsets, true);
+
+        verify(cluster).execute(contains("cursor = '1795243650000000000.0000000000'"));
+        verify(snapshot, never()).changefeedStartedWithoutCursor();
+    }
+
+    @Test
+    void tellsTheIncrementalSnapshotAboutTheScanThatAnswersARejectedCursor() throws Exception {
+        final EventDispatcher<CockroachDBPartition, TableId> dispatcher = dispatcher();
+        final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        final String stored = "1795243600000000000.0000000000";
+        final Statement cluster = clusterListing("1795243641446371339.0000000000", new String[][]{ { "public", "acct" } });
+        when(cluster.execute(anyString())).thenAnswer(invocation -> {
+            final String statement = invocation.getArgument(0);
+            if (statement.startsWith("CREATE CHANGEFEED") && statement.contains("cursor = '" + stored + "'")) {
+                throw new SQLException("ERROR: batch timestamp 1795243600.000000000,0 must be after replica GC threshold 1795243630.000000000,0");
+            }
+            return false;
+        });
+
+        source(Map.of("snapshot.mode", "when_needed"), dispatcher).createChangefeeds(connectionFor(cluster), List.of(ACCT),
+                offsetsAt(stored, "repro.reprodb.public.acct:0"), true);
+
+        verify(snapshot).changefeedStartedWithoutCursor();
     }
 
     private static JsonNode insertWithoutSourceBlock() throws Exception {

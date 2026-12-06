@@ -41,6 +41,7 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
+import io.debezium.connector.cockroachdb.CockroachDBOffsetContext;
 import io.debezium.connector.cockroachdb.CockroachDBSignalBasedIncrementalSnapshotChangeEventSource;
 import io.debezium.connector.common.BaseSourceTask;
 import io.debezium.junit.logging.LogInterceptor;
@@ -525,6 +526,100 @@ public class CockroachDBSinklessIT {
         assertThat(IncrementalSnapshotRecords.ids(thirdRun, table)).as("Rows of the snapshot after the second restart")
                 .containsExactlyElementsOf(LongStream.rangeClosed(stoppedBeforeARow ? 4 : 5, rows).boxed().toList());
         assertThat(pipeline.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
+    }
+
+    /**
+     * An incremental snapshot continues after a restart that finds no resolved timestamp in the offsets
+     * (debezium/dbz#3262). The records that the connector emits before the first resolved timestamp of its
+     * changefeed have no cursor in their offsets, and a connector that starts with such offsets starts a
+     * changefeed with an initial scan. The snapshot has read its next chunk by then, so the signals of that
+     * chunk are rows of the scan and no changes: the window of the chunk would never close, and the snapshot
+     * would read no row after it.
+     */
+    @Test
+    public void shouldContinueAnIncrementalSnapshotAfterARestartWithoutAResolvedTimestamp() throws Exception {
+        final int rows = 12;
+        final String table = "sinkless_early_rows";
+        final List<SourceRecord> secondRun = restartWithoutAResolvedTimestampDuringASnapshotOf(table, "sinkless_early_signal", rows, "initial");
+
+        assertThat(IncrementalSnapshotRecords.ids(secondRun, table)).as("Rows of the snapshot after the restart")
+                .containsExactlyElementsOf(LongStream.rangeClosed(4, rows).boxed().toList());
+        assertThat(otherRowsOf(secondRun, table)).as("Rows of the initial scan after the restart")
+                .containsAll(LongStream.rangeClosed(1, rows).boxed().toList());
+    }
+
+    /**
+     * The same restart with a snapshot mode that has no initial scan (debezium/dbz#3262). The changefeed starts
+     * at the time of its statement, and the signals of the chunk that the snapshot has read before are no
+     * events of it at all.
+     */
+    @Test
+    public void shouldContinueAnIncrementalSnapshotAfterARestartWithoutAResolvedTimestampAndWithoutAScan() throws Exception {
+        final int rows = 12;
+        final String table = "sinkless_noscan_rows";
+        final List<SourceRecord> secondRun = restartWithoutAResolvedTimestampDuringASnapshotOf(table, "sinkless_noscan_signal", rows, "no_data");
+
+        assertThat(IncrementalSnapshotRecords.ids(secondRun, table)).as("Rows of the snapshot after the restart")
+                .containsExactlyElementsOf(LongStream.rangeClosed(4, rows).boxed().toList());
+        assertThat(otherRowsOf(secondRun, table)).as("Rows of the table that are no rows of the snapshot").isEmpty();
+    }
+
+    /** The ids of the rows of a table in the records that are no rows of an incremental snapshot. */
+    private static List<Long> otherRowsOf(List<SourceRecord> records, String table) {
+        return records.stream()
+                .filter(record -> record.topic().endsWith("." + table) && !IncrementalSnapshotRecords.isRow(record, table))
+                .map(record -> ((Struct) record.value()).getStruct("after").getInt64("id"))
+                .toList();
+    }
+
+    /**
+     * Starts an incremental snapshot of a new table, stops the connector after the record of row 3, and starts
+     * it again with the offsets of that record without a cursor, in the given snapshot mode. Returns the
+     * records of the second run, which has to read the table to its end.
+     */
+    private List<SourceRecord> restartWithoutAResolvedTimestampDuringASnapshotOf(String table, String signals, int rows, String snapshotModeOfTheRestart)
+            throws Exception {
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE " + table + " (id INT8 PRIMARY KEY, name STRING NOT NULL)");
+            stmt.execute("INSERT INTO " + table + " SELECT i, 'name-' || i::STRING FROM generate_series(1, " + rows + ") AS g(i)");
+            stmt.execute("CREATE TABLE " + signals + " (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        }
+        final Map<String, String> config = sinklessConfig();
+        config.put("table.include.list", "public." + signals + ",public." + table);
+        config.put("signal.data.collection", DATABASE_NAME + ".public." + signals);
+        config.put("incremental.snapshot.chunk.size", "2");
+
+        // --- Run 1 starts the snapshot. ---
+        startTask(config);
+        final List<SourceRecord> firstRun = new ArrayList<>();
+        pollUntil(firstRun, 120, () -> countOp(firstRun, "r") >= rows);
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("INSERT INTO " + signals + " VALUES ('early-snapshot', 'execute-snapshot', '{\"data-collections\": [\"" + DATABASE_NAME
+                    + ".public." + table + "\"], \"type\": \"incremental\"}')");
+        }
+        pollUntil(firstRun, 120, () -> IncrementalSnapshotRecords.ids(firstRun, table).size() >= 3);
+        assertThat(IncrementalSnapshotRecords.ids(firstRun, table)).as("Rows of the snapshot in run 1").startsWith(1L, 2L, 3L);
+        task.stop();
+
+        // The connector has stopped after the record of row 3, and no resolved timestamp had arrived by then:
+        // the offsets have the row of the snapshot and no cursor.
+        final Map<String, Object> afterRow3 = new HashMap<>(firstRun.get(IncrementalSnapshotRecords.indexOf(firstRun, table, 3)).sourceOffset());
+        afterRow3.put("offset.cursor", CockroachDBOffsetContext.CURSOR_NOW);
+        afterRow3.put(CockroachDBOffsetContext.SNAPSHOT_COMPLETED_KEY, "false");
+        storedOffset.set(afterRow3);
+
+        // --- Run 2 starts a changefeed without a cursor, and continues the snapshot after row 3. ---
+        final LogInterceptor pipeline = new LogInterceptor("io.debezium.pipeline");
+        final String finished = "incremental snapshotting of table '" + DATABASE_NAME + ".public." + table + "' finished";
+        config.put("snapshot.mode", snapshotModeOfTheRestart);
+        startTask(config);
+        final List<SourceRecord> secondRun = new ArrayList<>();
+        pollUntil(secondRun, 120, () -> pipeline.containsMessage(finished));
+        // The rows of the last chunk are emitted before the query that finds no more rows.
+        pollUntil(secondRun, 3, () -> false);
+
+        assertThat(pipeline.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        return secondRun;
     }
 
     private static boolean isInsertedItem(SourceRecord record) {
