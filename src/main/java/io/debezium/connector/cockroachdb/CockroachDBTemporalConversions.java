@@ -69,9 +69,11 @@ import org.slf4j.LoggerFactory;
  *
  * <p>The fields of the Debezium time types have no infinity. The connector emits the values that the
  * PostgreSQL connector emits for it, so that a consumer finds the same for both databases: the days of the
- * dates {@code +5877611-06-21} and {@code -5877611-06-22} for a {@code DATE}, the largest and the smallest
+ * date {@code -5877611-06-22} for a {@code DATE} that is {@code -infinity}, the largest and the smallest
  * value of the field for a {@code TIMESTAMP}, and the texts {@code infinity} and {@code -infinity} for a
- * {@code TIMESTAMPTZ}. The end of the day is a day of microseconds for a {@code TIME}. For a {@code TIMETZ}
+ * {@code TIMESTAMPTZ}. A {@code DATE} that is {@code infinity} is the exception. Its field is {@code null}:
+ * the PostgreSQL connector emits the days of the date {@code +5877611-06-21} for it, which the Debezium JDBC
+ * sink cannot write. The end of the day is a day of microseconds for a {@code TIME}. For a {@code TIMETZ}
  * it is {@code 24:00:00Z} at UTC, as in the PostgreSQL connector, and the start of the day at another
  * offset, because the field has no other text for it.</p>
  *
@@ -105,9 +107,6 @@ final class CockroachDBTemporalConversions {
 
     /** The text of negative infinity. */
     static final String NEGATIVE_INFINITY = "-infinity";
-
-    /** The days since the epoch that stand for an infinite {@code DATE}, as in the PostgreSQL connector. */
-    static final int POSITIVE_INFINITY_DATE = Math.toIntExact(LocalDate.parse("+5877611-06-21").toEpochDay());
 
     /** The days since the epoch that stand for a negative infinite {@code DATE}, as in the PostgreSQL connector. */
     static final int NEGATIVE_INFINITY_DATE = Math.toIntExact(LocalDate.parse("-5877611-06-22").toEpochDay());
@@ -148,7 +147,10 @@ final class CockroachDBTemporalConversions {
 
     /**
      * Parses a CockroachDB {@code DATE} string into the days since the epoch for {@link io.debezium.time.Date}.
-     * Returns {@code null} for null, empty, or unparseable input.
+     * Returns {@code null} for null, empty, or unparseable input, and for an infinite date: the PostgreSQL
+     * connector emits the days of the date {@code +5877611-06-21} for it, and the Debezium JDBC sink fails at
+     * that value ("date is out of range"). The value for a negative infinite date is one that the sink writes
+     * as {@code -infinity}.
      */
     static Integer parseDateDays(String value) {
         if (value == null || value.isEmpty()) {
@@ -156,7 +158,8 @@ final class CockroachDBTemporalConversions {
         }
         String v = value.trim();
         if (POSITIVE_INFINITY.equals(v)) {
-            return POSITIVE_INFINITY_DATE;
+            LOGGER.warn("Cannot parse date '{}', returning null", value);
+            return null;
         }
         if (NEGATIVE_INFINITY.equals(v)) {
             return NEGATIVE_INFINITY_DATE;

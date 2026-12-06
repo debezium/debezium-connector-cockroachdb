@@ -204,7 +204,8 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
      * {@code B'1010'}, a collated string with its collation, the default of an enum column with the name of its
      * type, a DECIMAL without the scale of its column, and an infinite FLOAT as {@code +Inf}. The schema of the
      * record has each default as the value that an event of the column carries. The row shows that value: it
-     * takes every default.
+     * takes every default. An infinite FLOAT has no default in the schema: the Debezium JDBC sink fails when
+     * it writes such a default into the definition of a column.
      */
     @Test
     public void shouldWriteDefaultsAsTheValuesOfTheEvents() throws Exception {
@@ -269,13 +270,20 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         defaults.put("d_nan", "NaN");
         defaults.put("d_inf", "Infinity");
         defaults.put("d_ninf", "-Infinity");
-        defaults.put("f_inf", Double.POSITIVE_INFINITY);
-        defaults.put("f_ninf", Double.NEGATIVE_INFINITY);
         defaults.put("f_nan", Double.NaN);
-        defaults.put("r_inf", Float.POSITIVE_INFINITY);
         for (Map.Entry<String, Object> column : defaults.entrySet()) {
             assertThat(after.get(column.getKey())).as("Value of %s", column.getKey()).isEqualTo(column.getValue());
             assertThat(schema.field(column.getKey()).schema().defaultValue()).as("Default of %s", column.getKey()).isEqualTo(column.getValue());
+        }
+
+        // The row has the infinite defaults, and the schema has none for them.
+        Map<String, Object> infinite = new LinkedHashMap<>();
+        infinite.put("f_inf", Double.POSITIVE_INFINITY);
+        infinite.put("f_ninf", Double.NEGATIVE_INFINITY);
+        infinite.put("r_inf", Float.POSITIVE_INFINITY);
+        for (Map.Entry<String, Object> column : infinite.entrySet()) {
+            assertThat(after.get(column.getKey())).as("Value of %s", column.getKey()).isEqualTo(column.getValue());
+            assertThat(schema.field(column.getKey()).schema().defaultValue()).as("Default of %s", column.getKey()).isNull();
         }
 
         // The default of a JSONB column is the JSON of the value. CockroachDB writes it with other white space
@@ -355,7 +363,7 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
      * Infinity, a year before the common era, a year of more than four digits and the end of the day
      * (debezium/dbz#3253). CockroachDB writes them in forms that the ISO formats do not read, and
      * the fields of the Debezium time types have no infinity, for which the connector emits the values of
-     * the PostgreSQL connector.
+     * the PostgreSQL connector. An infinite DATE stays null: the Debezium JDBC sink fails at that value.
      */
     @Test
     public void shouldEmitTemporalValuesAtTheEdges() throws Exception {
@@ -387,7 +395,8 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         }
         assertThat(rows).as("Should receive the six seed rows").hasSize(6);
 
-        assertTemporalValues(rows.get(1L), 2146033979, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
+        // An infinite DATE stays null: the Debezium JDBC sink fails at the value of the PostgreSQL connector.
+        assertTemporalValues(rows.get(1L), null, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
         assertTemporalValues(rows.get(2L), -2147472691, Long.MIN_VALUE, "-infinity", 0L, "00:00:00-15:59");
         // The end of the day at an offset other than UTC is the same time of the day in a form that the type has.
         assertTemporalValues(rows.get(3L), (int) LocalDate.of(-43, 3, 15).toEpochDay(), -63517780800000000L, "-0043-03-15T12:00:00Z",
@@ -402,13 +411,15 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         // The defaults of the columns, in the schema and as the values of the rows.
         Struct row = rows.get(1L);
         Schema schema = row.schema();
-        assertThat(schema.field("d_inf").schema().defaultValue()).isEqualTo(2146033979);
-        assertThat(schema.field("ts_ninf").schema().defaultValue()).isEqualTo(Long.MIN_VALUE);
+        // The schema has no default that the Debezium JDBC sink cannot write into the definition of a column:
+        // an infinite DATE or TIMESTAMP, and a year of more than four digits.
+        assertThat(schema.field("d_inf").schema().defaultValue()).isNull();
+        assertThat(schema.field("ts_ninf").schema().defaultValue()).isNull();
         assertThat(schema.field("tstz_inf").schema().defaultValue()).isEqualTo("infinity");
         assertThat(schema.field("ts_bc").schema().defaultValue()).isEqualTo(-63517780800000000L);
-        assertThat(schema.field("tstz_far").schema().defaultValue()).isEqualTo("+10000-01-01T00:00:00Z");
+        assertThat(schema.field("tstz_far").schema().defaultValue()).isNull();
         assertThat(schema.field("t_end").schema().defaultValue()).isEqualTo(86_400_000_000L);
-        assertThat(row.getInt32("d_inf")).isEqualTo(2146033979);
+        assertThat(row.getInt32("d_inf")).isNull();
         assertThat(row.getInt64("ts_ninf")).isEqualTo(Long.MIN_VALUE);
         assertThat(row.getString("tstz_inf")).isEqualTo("infinity");
         assertThat(row.getInt64("ts_bc")).isEqualTo(-63517780800000000L);
@@ -416,7 +427,7 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         assertThat(row.getInt64("t_end")).isEqualTo(86_400_000_000L);
     }
 
-    private static void assertTemporalValues(Struct row, int date, long timestamp, String zonedTimestamp, long time, String zonedTime) {
+    private static void assertTemporalValues(Struct row, Integer date, long timestamp, String zonedTimestamp, long time, String zonedTime) {
         assertThat(row).as("Should receive the row").isNotNull();
         String id = "row " + row.getInt64("id");
         assertThat(row.getInt32("d")).as("DATE of %s", id).isEqualTo(date);

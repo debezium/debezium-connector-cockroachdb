@@ -198,12 +198,17 @@ public class CockroachDBTemporalConversionsTest {
     }
 
     @Test
-    public void infiniteDateHasTheValueOfThePostgresConnector() {
-        // The days of the dates +5877611-06-21 and -5877611-06-22, which no DATE can have.
-        assertThat(CockroachDBTemporalConversions.parseDateDays("infinity")).isEqualTo(2146033979);
+    public void negativeInfiniteDateHasTheValueOfThePostgresConnector() {
+        // The days of the date -5877611-06-22, which no DATE can have.
         assertThat(CockroachDBTemporalConversions.parseDateDays("-infinity")).isEqualTo(-2147472691);
-        assertThat(CockroachDBTemporalConversions.parseDateDays("infinity")).isEqualTo((int) LocalDate.parse("+5877611-06-21").toEpochDay());
         assertThat(CockroachDBTemporalConversions.parseDateDays("-infinity")).isEqualTo((int) LocalDate.parse("-5877611-06-22").toEpochDay());
+    }
+
+    @Test
+    public void infiniteDateStaysNull() {
+        // The PostgreSQL connector emits 2146033979 for it, the days of the date +5877611-06-21. The Debezium
+        // JDBC sink fails at that value ("date is out of range"), so the value stays null.
+        assertThat(CockroachDBTemporalConversions.parseDateDays("infinity")).isNull();
     }
 
     @Test

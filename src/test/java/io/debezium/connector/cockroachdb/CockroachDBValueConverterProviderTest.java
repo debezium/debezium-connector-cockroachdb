@@ -590,7 +590,6 @@ public class CockroachDBValueConverterProviderTest {
 
     @Test
     void temporalValueAtTheEdgeThatTheRecordEmitterHasReadIsKept() {
-        assertThat(converterOf("DATE").convert(2146033979)).isEqualTo(2146033979);
         assertThat(converterOf("DATE").convert(-2147472691)).isEqualTo(-2147472691);
         assertThat(converterOf("TIMESTAMP").convert(Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
         assertThat(converterOf("TIMESTAMP").convert(Long.MIN_VALUE)).isEqualTo(Long.MIN_VALUE);
@@ -605,7 +604,8 @@ public class CockroachDBValueConverterProviderTest {
 
     @Test
     void temporalTextAtTheEdgeIsConverted() {
-        assertThat(converterOf("DATE").convert("infinity")).isEqualTo(2146033979);
+        // An infinite DATE stays null: the Debezium JDBC sink fails at the value of the PostgreSQL connector.
+        assertThat(converterOf("DATE").convert("infinity")).isNull();
         assertThat(converterOf("DATE").convert("-infinity")).isEqualTo(-2147472691);
         assertThat(converterOf("DATE").convert("0044-03-15 BC")).isEqualTo((int) LocalDate.of(-43, 3, 15).toEpochDay());
         assertThat(converterOf("DATE").convert("10000-01-01")).isEqualTo((int) LocalDate.of(10000, 1, 1).toEpochDay());
