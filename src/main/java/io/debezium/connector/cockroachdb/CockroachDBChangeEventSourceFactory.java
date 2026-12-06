@@ -84,7 +84,7 @@ public class CockroachDBChangeEventSourceFactory implements ChangeEventSourceFac
             return Optional.empty();
         }
 
-        final CockroachDBConnection connection = new CockroachDBConnection(config);
+        final CockroachDBConnection connection = CockroachDBConnection.forChunkQueries(config);
         return Optional.of(new CockroachDBSignalBasedIncrementalSnapshotChangeEventSource(
                 config,
                 connection,
@@ -96,5 +96,4 @@ public class CockroachDBChangeEventSourceFactory implements ChangeEventSourceFac
                 notificationService,
                 capturedTables));
     }
-
 }

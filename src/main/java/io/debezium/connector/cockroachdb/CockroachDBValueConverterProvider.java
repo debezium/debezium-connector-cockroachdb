@@ -197,8 +197,17 @@ public class CockroachDBValueConverterProvider implements ValueConverterProvider
         }
     }
 
+    /**
+     * The converter of a column. A column that bounds the chunks of an incremental snapshot comes as a
+     * {@link SnapshotKeyValue}, and the record gets the value that a changefeed event would carry.
+     */
     @Override
     public ValueConverter converter(Column column, Field fieldDefn) {
+        final ValueConverter converter = converterOfType(column, fieldDefn);
+        return value -> converter.convert(value instanceof SnapshotKeyValue ? ((SnapshotKeyValue) value).changefeedValue() : value);
+    }
+
+    private ValueConverter converterOfType(Column column, Field fieldDefn) {
         if (column == null || fieldDefn == null) {
             return value -> value != null ? value.toString() : null;
         }

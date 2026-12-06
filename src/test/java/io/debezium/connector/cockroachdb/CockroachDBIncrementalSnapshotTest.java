@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -17,8 +18,12 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.config.Configuration;
+import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
+import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotContext;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 
 import ch.qos.logback.classic.Level;
@@ -146,5 +151,143 @@ public class CockroachDBIncrementalSnapshotTest {
             logger.detachAppender(warnings);
             warnings.stop();
         }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Hidden key columns (debezium/dbz#3244): SELECT * leaves out the columns that
+    // CockroachDB hides, and the primary key of a table without a declared one is the hidden
+    // column rowid. A chunk without its key column could not be read, so the incremental
+    // snapshot of such a table read nothing.
+    // ---------------------------------------------------------------------------------------
+
+    private static Table tableWithoutDeclaredPrimaryKey() {
+        return Table.editor()
+                .tableId(new TableId("testdb", "public", "notes"))
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(true).create())
+                .addColumn(Column.editor().name("text").type("STRING").jdbcType(Types.VARCHAR).optional(true).create())
+                .addColumn(Column.editor().name("rowid").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .setPrimaryKeyNames("rowid")
+                .create();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Values and chunk bounds of an incremental snapshot (debezium/dbz#3243). A chunk
+    // query returns every value as a changefeed event carries it, which is what to_json
+    // returns, and the columns that bound the chunks a second time as text.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void chunkQueryReturnsTheValuesOfAChangefeedEventAndTheBoundsAsText() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+            Table table = tableWithoutDeclaredPrimaryKey();
+            String name = connection.quotedTableIdString(table.id());
+
+            assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"text\") AS \"text\", to_json(chunk.\"rowid\") AS \"rowid\", "
+                            + "chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"id\", \"text\", \"rowid\" FROM " + name + " ORDER BY \"rowid\" LIMIT 1024) AS chunk "
+                            + "ORDER BY chunk.\"rowid\"");
+        }
+    }
+
+    @Test
+    public void maximumKeyQueryReturnsTheBoundsAsText() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+            Table table = tableWithoutDeclaredPrimaryKey();
+            String name = connection.quotedTableIdString(table.id());
+
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"rowid\" FROM " + name + " ORDER BY \"rowid\" DESC LIMIT 1) AS chunk");
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.of("\"id\" > 5")))
+                    .isEqualTo("SELECT chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"rowid\" FROM " + name + " WHERE \"id\" > 5 ORDER BY \"rowid\" DESC LIMIT 1) AS chunk");
+        }
+    }
+
+    @Test
+    public void chunkQueryKeepsTheConditionsTheOrderAndTheLimitWithTheRows() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+            Table table = regionalByRowTable();
+            String name = connection.quotedTableIdString(table.id());
+            // The position after a chunk and the maximum key are texts, as the queries return them.
+            context.nextChunkPosition(new Object[]{ "us-east1", "5" });
+            context.maximumKey(new Object[]{ "us-west1", "9" });
+
+            String query = queries.buildChunkQuery(context, table, 10, Optional.of("\"v\" <> 'x'"));
+
+            assertThat(query)
+                    .startsWith("SELECT to_json(chunk.\"crdb_region\") AS \"crdb_region\", to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"v\") AS \"v\", "
+                            + "chunk.\"crdb_region\"::STRING AS \"crdb_region\", chunk.\"id\"::STRING AS \"id\" "
+                            + "FROM (SELECT \"crdb_region\", \"id\", \"v\" FROM " + name + " WHERE ")
+                    .endsWith(" AND \"v\" <> 'x' ORDER BY \"crdb_region\", \"id\" LIMIT 10) AS chunk ORDER BY chunk.\"crdb_region\", chunk.\"id\"");
+            // The lower bound after the last row of the chunk before, and the upper bound of the table.
+            assertThat(query.chars().filter(character -> character == '?').count()).isEqualTo(6);
+        }
+    }
+
+    @Test
+    public void chunkQueryReturnsABoundThatTheColumnFilterLeavesOutOnlyAsText() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of("column.exclude.list", ".*\\.notes\\.text"));
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
+            Table table = tableWithoutDeclaredPrimaryKey();
+            String name = connection.quotedTableIdString(table.id());
+
+            assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"rowid\") AS \"rowid\", chunk.\"text\"::STRING AS \"text\" "
+                            + "FROM (SELECT \"id\", \"rowid\", \"text\" FROM " + name + " ORDER BY \"text\" LIMIT 1024) AS chunk "
+                            + "ORDER BY chunk.\"text\"");
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT chunk.\"text\"::STRING AS \"text\" "
+                            + "FROM (SELECT \"text\" FROM " + name + " ORDER BY \"text\" DESC LIMIT 1) AS chunk");
+        }
+    }
+
+    @Test
+    public void boundOfATimestampWithTimeZoneIsTheTextOfItsChangefeedValue() throws Exception {
+        // CockroachDB fails to cast a TIMESTAMPTZ of a row to a string when it is infinity or -infinity.
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+            Table table = Table.editor()
+                    .tableId(new TableId("testdb", "public", "events"))
+                    .addColumn(Column.editor().name("at").type("timestamptz").jdbcType(Types.TIMESTAMP_WITH_TIMEZONE).optional(false).create())
+                    .addColumn(Column.editor().name("seen").type("timestamp").jdbcType(Types.TIMESTAMP).optional(false).create())
+                    .setPrimaryKeyNames("at", "seen")
+                    .create();
+
+            assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
+                    .contains(", to_json(chunk.\"at\")#>>'{}' AS \"at\", chunk.\"seen\"::STRING AS \"seen\" FROM (");
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
+                    .startsWith("SELECT to_json(chunk.\"at\")#>>'{}' AS \"at\", chunk.\"seen\"::STRING AS \"seen\" FROM (");
+        }
+    }
+
+    private static IncrementalSnapshotContext<TableId> snapshotWithSurrogateKey(String column) {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), column);
+        return context;
+    }
+
+    private static Table regionalByRowTable() {
+        return Table.editor()
+                .tableId(new TableId("testdb", "public", "accounts"))
+                .addColumn(Column.editor().name("crdb_region").type("crdb_internal_region").jdbcType(Types.VARCHAR).optional(false).create())
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("v").type("STRING").jdbcType(Types.VARCHAR).optional(true).create())
+                .setPrimaryKeyNames("crdb_region", "id")
+                .create();
     }
 }
