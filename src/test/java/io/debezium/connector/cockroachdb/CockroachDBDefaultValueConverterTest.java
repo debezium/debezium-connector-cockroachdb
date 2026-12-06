@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 
@@ -110,6 +111,26 @@ public class CockroachDBDefaultValueConverterTest {
         Column col = column("TIMESTAMPTZ");
         Optional<Object> parsed = converter.parseDefaultValue(col, "'2026-01-01 10:00:00+00':::TIMESTAMPTZ");
         assertThat(parsed).isPresent().get().isInstanceOf(String.class).isEqualTo("2026-01-01T10:00:00Z");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Time zone of a TIMESTAMPTZ default (debezium/dbz#3252). CockroachDB writes the
+    // default in the time zone of the session, and the session of the connector has the time
+    // zone of the JVM. The texts are the ones of CockroachDB v25.4 for the same default in
+    // sessions with the time zones UTC, America/New_York and Asia/Kolkata.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void shouldParseTimestamptzDefaultInUtcWhateverTheTimeZoneOfTheSession() {
+        Column col = column("TIMESTAMPTZ");
+        // DEFAULT '2026-07-01 10:00:00.123456+00'
+        assertThat(converter.parseDefaultValue(col, "'2026-07-01 10:00:00.123456+00':::TIMESTAMPTZ")).contains("2026-07-01T10:00:00.123456Z");
+        assertThat(converter.parseDefaultValue(col, "'2026-07-01 06:00:00.123456-04':::TIMESTAMPTZ")).contains("2026-07-01T10:00:00.123456Z");
+        assertThat(converter.parseDefaultValue(col, "'2026-07-01 15:30:00.123456+05:30':::TIMESTAMPTZ")).contains("2026-07-01T10:00:00.123456Z");
+        // DEFAULT '1800-01-01 12:00:00+00': the offset of a time before the time zones has seconds.
+        assertThat(converter.parseDefaultValue(col, "'1800-01-01 12:00:00+00':::TIMESTAMPTZ")).contains("1800-01-01T12:00:00Z");
+        assertThat(converter.parseDefaultValue(col, "'1800-01-01 07:03:58-04:56:02':::TIMESTAMPTZ")).contains("1800-01-01T12:00:00Z");
+        assertThat(converter.parseDefaultValue(col, "'1800-01-01 17:53:28+05:53:28':::TIMESTAMPTZ")).contains("1800-01-01T12:00:00Z");
     }
 
     @Test
@@ -219,6 +240,28 @@ public class CockroachDBDefaultValueConverterTest {
         assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'-infinity':::TIMESTAMP")).contains(Long.MIN_VALUE);
         assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'infinity':::TIMESTAMPTZ")).contains("infinity");
         assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'-infinity':::TIMESTAMPTZ")).contains("-infinity");
+    }
+
+    @Test
+    public void shouldParseDefaultsBeforeTheCommonEra() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'0044-03-15 BC':::DATE")).contains((int) LocalDate.of(-43, 3, 15).toEpochDay());
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'0044-03-15 12:00:00 BC':::TIMESTAMP")).contains(-63517780800000000L);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'0044-03-15 12:00:00+00 BC':::TIMESTAMPTZ")).contains("-0043-03-15T12:00:00Z");
+        // The same default in a session with the time zone America/New_York.
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'0044-03-15 07:03:58-04:56:02 BC':::TIMESTAMPTZ"))
+                .contains("-0043-03-15T12:00:00Z");
+    }
+
+    @Test
+    public void shouldParseDefaultsOfAYearWithMoreThanFourDigits() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'10000-01-01':::DATE")).contains((int) LocalDate.of(10000, 1, 1).toEpochDay());
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'10000-01-01 00:00:00':::TIMESTAMP")).contains(253402300800000000L);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'10000-01-01 00:00:00+00':::TIMESTAMPTZ")).contains("+10000-01-01T00:00:00Z");
+        // The same default in a session with the time zone America/New_York, where it is in the year 9999.
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'9999-12-31 19:00:00-05':::TIMESTAMPTZ")).contains("+10000-01-01T00:00:00Z");
+        // The latest TIMESTAMPTZ in a session with the time zone Asia/Kolkata, where it is in the year after.
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'294277-01-01 05:29:59.999999+05:30':::TIMESTAMPTZ"))
+                .contains("+294276-12-31T23:59:59.999999Z");
     }
 
     @Test
