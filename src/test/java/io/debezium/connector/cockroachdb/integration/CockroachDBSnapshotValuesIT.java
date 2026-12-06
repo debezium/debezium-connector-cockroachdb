@@ -158,6 +158,35 @@ public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
     }
 
     /**
+     * CockroachDB orders NULL before every value (debezium/dbz#3245). The chunks of this snapshot
+     * are bounded by a column that can be NULL, and the first chunk ends with a row that has NULL in it.
+     */
+    @Test
+    public void shouldReadTheRowsAfterAChunkThatEndsWithNull() throws Exception {
+        String database = "snapshot_null_key_testdb";
+        connection = openDatabase(database);
+        sql("CREATE TABLE n_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        sql("CREATE TABLE n_orders (id INT8 PRIMARY KEY, ref INT8 UNIQUE)");
+        sql("INSERT INTO n_orders VALUES (1, NULL), (2, NULL), (3, NULL), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80), (9, 90)");
+
+        Map<String, String> config = baseConnectorConfig("snapshot-null-key-test", database, "public.n_signal,public.n_orders");
+        config.put("signal.data.collection", database + ".public.n_signal");
+        // As many rows as have NULL in the column that bounds the chunks.
+        config.put("incremental.snapshot.chunk.size", "3");
+        startTask(config);
+
+        Map<String, Map<Long, SourceRecord>> events = collect(record -> !isIncrementalSnapshotRead(record), Map.of("n_orders", 9), 90);
+        assertThat(idsOf(events, "n_orders")).as("The initial scan of the changefeed delivers every row").hasSize(9);
+
+        sql("INSERT INTO n_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": [\"" + database
+                + ".public.n_orders\"], \"type\": \"incremental\", \"surrogate-key\": \"ref\"}')");
+        Map<String, Map<Long, SourceRecord>> snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, Map.of("n_orders", 9), 90);
+
+        assertThat(idsOf(snapshot, "n_orders")).as("The rows with NULL and the rows with a value")
+                .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+    }
+
+    /**
      * A session of the connector can have other settings than the ones that the JDBC driver gives it, from
      * {@code database.initial.statements} or from the defaults of its role. The text of a {@code FLOAT8} and
      * of a {@code BYTES} value, which bound the chunks, depends on them, and so does the JSON of an

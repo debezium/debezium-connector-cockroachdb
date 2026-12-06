@@ -98,15 +98,6 @@ public class CockroachDBIncrementalSnapshotTest {
     }
 
     @Test
-    public void shouldHaveNullsSortLastForCockroachDB() throws Exception {
-        CockroachDBConnectorConfig config = createConfig(Map.of());
-        io.debezium.connector.cockroachdb.connection.CockroachDBConnection conn = new io.debezium.connector.cockroachdb.connection.CockroachDBConnection(config);
-        Optional<Boolean> nullsSortLast = conn.nullsSortLast();
-        assertThat(nullsSortLast).isPresent();
-        assertThat(nullsSortLast.get()).isTrue();
-    }
-
-    @Test
     public void shouldIdentifySnapshotRequestsOutsideFrozenChangefeedSet() {
         Set<TableId> captured = Set.of(
                 new TableId("testdb", "public", "orders"),
@@ -272,6 +263,49 @@ public class CockroachDBIncrementalSnapshotTest {
                     .contains(", to_json(chunk.\"at\")#>>'{}' AS \"at\", chunk.\"seen\"::STRING AS \"seen\" FROM (");
             assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
                     .startsWith("SELECT to_json(chunk.\"at\")#>>'{}' AS \"at\", chunk.\"seen\"::STRING AS \"seen\" FROM (");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The order of NULL (debezium/dbz#3245): CockroachDB orders NULL before every
+    // value. A chunk that ends with NULL is followed by the rows that have a value.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void nullIsBeforeEveryValue() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            assertThat(connection.nullsSortLast()).contains(false);
+        }
+    }
+
+    @Test
+    public void chunkAfterARowWithNullReadsTheRowsThatHaveAValue() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
+            context.nextChunkPosition(new Object[]{ null });
+            context.maximumKey(new Object[]{ "z" });
+
+            assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
+                    .contains(" WHERE (\"text\" IS NOT NULL) AND NOT ")
+                    .doesNotContain("1 = 0");
+        }
+    }
+
+    @Test
+    public void chunkAfterARowWithAValueDoesNotReadTheRowsWithNullAgain() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
+            context.nextChunkPosition(new Object[]{ "m" });
+            context.maximumKey(new Object[]{ "z" });
+
+            assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
+                    .contains(" WHERE ((\"text\" > ? AND \"text\" IS NOT NULL)) AND NOT ")
+                    .doesNotContain("\"text\" > ? OR \"text\" IS NULL");
         }
     }
 
