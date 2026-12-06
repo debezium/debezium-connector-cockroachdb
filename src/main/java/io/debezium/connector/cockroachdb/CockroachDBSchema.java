@@ -5,6 +5,8 @@
  */
 package io.debezium.connector.cockroachdb;
 
+import java.math.BigDecimal;
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -62,6 +64,15 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
      */
     private final Map<TableId, List<String>> primaryIndexColumns = new ConcurrentHashMap<>();
 
+    /** When the definition of each table was read (see {@link #definitionReadOf}). */
+    private final Map<TableId, DefinitionRead> definitionReads = new ConcurrentHashMap<>();
+
+    /**
+     * One table definition is read and registered at a time, so that of two reads the later one registers its
+     * definition last.
+     */
+    private final Object definitionLock = new Object();
+
     public CockroachDBSchema(CdcSourceTaskContext<CockroachDBConnectorConfig> cdcSourceTaskContext,
                              TopicNamingStrategy<TableId> topicNamingStrategy,
                              CockroachDBValueConverterProvider valueConverterProvider) {
@@ -84,6 +95,28 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
                 cdcSourceTaskContext);
     }
 
+    /**
+     * When the connector read the definition of a table.
+     *
+     * @param clusterTime the timestamp of the cluster before the read, so that the definition is no older than
+     *            it, or {@code null} when that is not known
+     * @param nanoTime the time after the read, as {@link System#nanoTime()} gives it
+     */
+    public record DefinitionRead(BigDecimal clusterTime, long nanoTime) {
+    }
+
+    /**
+     * When the connector read the definition that {@link #tableFor} returns. A caller that needs both asks for
+     * the time first: the definition can be read again in between, and it is then newer than the time says,
+     * never older.
+     *
+     * @return the read, or {@code null} for a table whose definition was not read by {@link #initialize} or
+     *         {@link #refreshTable}
+     */
+    public DefinitionRead definitionReadOf(TableId tableId) {
+        return definitionReads.get(tableId);
+    }
+
     public void initialize(CockroachDBConnectorConfig config) {
         LOGGER.info("Initializing CockroachDBSchema");
         try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
@@ -98,28 +131,87 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
     }
 
     void initialize(CockroachDBConnection connection) throws SQLException {
-        connection.readSchema(tables(), null, null, getTableFilter(), null, true);
-        for (TableId tableId : List.copyOf(tables().tableIds())) {
-            final Table table = tables().forTable(tableId);
-            final Table captured = withoutColumnsThatNoEventCarries(connection, table);
-            if (captured != table) {
-                tables().overwriteTable(captured);
+        synchronized (definitionLock) {
+            final Connection session = connection.connection();
+            final BigDecimal clusterTime = clusterTimeOf(session);
+            connection.readSchema(tables(), null, null, getTableFilter(), null, true);
+            for (TableId tableId : List.copyOf(tables().tableIds())) {
+                final Table table = tables().forTable(tableId);
+                final Table captured = withoutColumnsThatNoEventCarries(connection, table);
+                if (captured != table) {
+                    tables().overwriteTable(captured);
+                }
             }
+            refreshSchemas();
+            final DefinitionRead read = new DefinitionRead(isStillOpen(connection, session) ? clusterTime : null, System.nanoTime());
+            tableIds().forEach(tableId -> definitionReads.put(tableId, read));
         }
-        refreshSchemas();
     }
 
     public Table refreshTable(CockroachDBConnection connection, TableId tableId) throws SQLException {
-        LOGGER.info("Refreshing schema for table {}", tableId);
-        Table updatedTable = readTable(connection, tableId);
-        if (updatedTable == null) {
-            LOGGER.warn("Table {} no longer exists after schema refresh", tableId);
+        synchronized (definitionLock) {
+            LOGGER.info("Refreshing schema for table {}", tableId);
+            final Connection session = connection.connection();
+            final BigDecimal clusterTime = clusterTimeOf(session);
+            Table updatedTable = readTable(connection, tableId);
+            if (updatedTable == null) {
+                LOGGER.warn("Table {} no longer exists after schema refresh", tableId);
+                return null;
+            }
+            tables().overwriteTable(updatedTable);
+            refreshSchema(tableId);
+            // After the definition, so that whoever sees the time of this read gets its definition, or a later one.
+            definitionReads.put(tableId, new DefinitionRead(isStillOpen(connection, session) ? clusterTime : null, System.nanoTime()));
+            LOGGER.info("Schema refreshed for table {} ({} columns)", tableId, updatedTable.columns().size());
+            return updatedTable;
+        }
+    }
+
+    /**
+     * Registers a definition that was not read by {@link #refreshTable}: the incremental snapshot does that for
+     * a table that the connector has not registered. When such a definition was read is not known.
+     */
+    @Override
+    public void refresh(Table table) {
+        synchronized (definitionLock) {
+            definitionReads.remove(table.id());
+            super.refresh(table);
+        }
+    }
+
+    /**
+     * Reads the timestamp of the cluster before a table definition is read over the same session. The statements
+     * of one session run on one node, whose clock does not go back, so the definition is no older than the
+     * timestamp.
+     *
+     * @return the timestamp, or {@code null} when CockroachDB does not return one. The definition is read all the
+     *         same, and the connector then knows nothing about its age.
+     * @throws SQLException when the session is closed, as the read of the definition would fail
+     */
+    private static BigDecimal clusterTimeOf(Connection session) throws SQLException {
+        try {
+            return new BigDecimal(CockroachDBConnection.clusterTimestamp(session).trim());
+        }
+        catch (SQLException e) {
+            if (session.isClosed()) {
+                throw e;
+            }
+            LOGGER.debug("Could not read the cluster timestamp before a table definition: {}", e.getMessage());
             return null;
         }
-        tables().overwriteTable(updatedTable);
-        refreshSchema(tableId);
-        LOGGER.info("Schema refreshed for table {} ({} columns)", tableId, updatedTable.columns().size());
-        return updatedTable;
+        catch (NumberFormatException e) {
+            LOGGER.debug("CockroachDB returned a cluster timestamp that is no number: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Whether the definition was read over the session whose timestamp was read before it. The driver closes a
+     * session after an I/O error, and the next statement opens another one, possibly to a node whose clock is
+     * behind.
+     */
+    private static boolean isStillOpen(CockroachDBConnection connection, Connection session) throws SQLException {
+        return connection.isConnected() && connection.connection() == session;
     }
 
     /**

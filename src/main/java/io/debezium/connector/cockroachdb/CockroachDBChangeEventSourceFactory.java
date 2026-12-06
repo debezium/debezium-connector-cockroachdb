@@ -96,4 +96,5 @@ public class CockroachDBChangeEventSourceFactory implements ChangeEventSourceFac
                 notificationService,
                 capturedTables));
     }
+
 }

@@ -665,6 +665,7 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
 
         SnapshotMode(String value) {
             this.value = value;
+
         }
 
         @Override
