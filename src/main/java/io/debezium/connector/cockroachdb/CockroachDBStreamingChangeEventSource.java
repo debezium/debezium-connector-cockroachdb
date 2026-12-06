@@ -199,6 +199,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      */
     private static final Set<String> UNDEFINED_TABLE = Set.of("42P01", "3F000", "3D000");
 
+    /** The form in which the session of a sinkless changefeed returns the key and the value of an event. */
+    private static final String SINKLESS_BYTES_FORM = "SET bytea_output = 'hex'";
+
     /** The changefeed option that says what a changefeed sends for a virtual computed column. */
     private static final String VIRTUAL_COLUMNS = "virtual_columns";
 
@@ -2346,8 +2349,12 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // closes the connection (EOFException). Disabling autocommit_before_ddl on this session
             // lets the changefeed run inside pgjdbc's transaction so the cursor streams. See
             // CockroachDB issue #85436.
+            // The changefeed returns the key and the value of an event as BYTES, in the form of the session
+            // setting bytea_output. The driver reads the forms hex and escape. A role, a database or
+            // database.initial.statements can set base64, which the driver hands on as it is.
             try (Statement init = jdbc.createStatement()) {
                 init.execute("SET autocommit_before_ddl = false");
+                init.execute(SINKLESS_BYTES_FORM);
             }
             jdbc.setAutoCommit(false);
             try (Statement stmt = jdbc.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
