@@ -15,6 +15,7 @@ import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.JsonNode;
 
+import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.data.Envelope;
 import io.debezium.relational.Column;
 import io.debezium.relational.RelationalChangeRecordEmitter;
@@ -224,7 +225,7 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
                 // The event carries a JSONB value as JSON, and the field holds the JSON text of the
                 // value. For a JSONB string that is the string with its quotes and escapes: without
                 // them the text is no JSON, or it is the JSON of another value.
-                return node.toString();
+                return ChangefeedJsonMapper.toJsonText(node);
             default:
                 // STRING, TEXT, VARCHAR, UUID, INET, INTERVAL,
                 // ENUM, arrays, GEOGRAPHY, GEOMETRY, VECTOR
@@ -239,7 +240,7 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
                 }
                 else {
                     // Objects, arrays -> JSON string representation
-                    return node.toString();
+                    return ChangefeedJsonMapper.toJsonText(node);
                 }
         }
     }
