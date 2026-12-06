@@ -326,17 +326,7 @@ public class CockroachDBValueConverterProvider implements ValueConverterProvider
                             return null;
                         }
                     }
-                    switch (binaryMode) {
-                        case BASE64:
-                            return Base64.getEncoder().encodeToString(bytes);
-                        case BASE64_URL_SAFE:
-                            return Base64.getUrlEncoder().encodeToString(bytes);
-                        case HEX:
-                            return toHex(bytes);
-                        case BYTES:
-                        default:
-                            return ByteBuffer.wrap(bytes);
-                    }
+                    return encodeBinary(bytes);
                 };
 
             // JSON types -- pass through as string
@@ -346,6 +336,24 @@ public class CockroachDBValueConverterProvider implements ValueConverterProvider
 
             default:
                 return value -> value != null ? value.toString() : null;
+        }
+    }
+
+    /**
+     * Returns binary data in the form in which the connector emits it, which
+     * {@code binary.handling.mode} decides: bytes, or a base64 or hex string.
+     */
+    Object encodeBinary(byte[] bytes) {
+        switch (binaryMode) {
+            case BASE64:
+                return Base64.getEncoder().encodeToString(bytes);
+            case BASE64_URL_SAFE:
+                return Base64.getUrlEncoder().encodeToString(bytes);
+            case HEX:
+                return toHex(bytes);
+            case BYTES:
+            default:
+                return ByteBuffer.wrap(bytes);
         }
     }
 
