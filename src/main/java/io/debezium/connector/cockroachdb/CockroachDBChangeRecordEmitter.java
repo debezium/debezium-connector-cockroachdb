@@ -5,8 +5,6 @@
  */
 package io.debezium.connector.cockroachdb;
 
-import java.time.LocalDate;
-import java.time.format.DateTimeParseException;
 import java.util.List;
 import java.util.Locale;
 
@@ -269,7 +267,7 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
                 // ZonedTime is an offset-qualified string; normalize so it satisfies the type.
                 return CockroachDBTemporalConversions.normalizeZonedTime(node.asText());
             case "DATE":
-                return parseDateDays(node.asText());
+                return CockroachDBTemporalConversions.parseDateDays(node.asText());
             case "JSON":
             case "JSONB":
                 // The event carries a JSONB value as JSON, and the field holds the JSON text of the
@@ -292,24 +290,6 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
                     // Objects, arrays -> JSON string representation
                     return ChangefeedJsonMapper.toJsonText(node);
                 }
-        }
-    }
-
-    /**
-     * Parses a CockroachDB date string into days since epoch.
-     * Debezium's {@code Date} schema expects {@code int} (days since 1970-01-01).
-     */
-    private static Integer parseDateDays(String value) {
-        if (value == null || value.isEmpty()) {
-            return null;
-        }
-        try {
-            LocalDate date = LocalDate.parse(value);
-            return (int) date.toEpochDay();
-        }
-        catch (DateTimeParseException e) {
-            LOGGER.warn("Cannot parse date '{}', returning null", value);
-            return null;
         }
     }
 }

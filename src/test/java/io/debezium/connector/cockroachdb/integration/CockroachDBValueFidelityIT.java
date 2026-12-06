@@ -1,0 +1,265 @@
+/*
+ * Copyright Debezium Authors.
+ *
+ * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
+ */
+package io.debezium.connector.cockroachdb.integration;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.nio.ByteBuffer;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.json.JsonConverter;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+
+/**
+ * Values that have to arrive as they are in the table: JSONB strings with their quotes
+ * (debezium/dbz#3248), a BYTES column with a default under every {@code binary.handling.mode}
+ * (debezium/dbz#3249), a DECIMAL of more than 1,000 digits (debezium/dbz#3250), the default of
+ * a TIMESTAMPTZ column in UTC (debezium/dbz#3252), and temporal values at the edges of their types
+ * (debezium/dbz#3253).
+ *
+ * @author Virag Tripathi
+ */
+public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
+
+    private Connection connection;
+
+    @AfterEach
+    public void closeConnection() throws Exception {
+        if (connection != null && !connection.isClosed()) {
+            connection.close();
+        }
+        connection = null;
+    }
+
+    @Test
+    public void shouldEmitJsonbStringsWithTheirQuotes() throws Exception {
+        connection = openDatabase("jsonb_text_testdb");
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS docs (id INT8 PRIMARY KEY, doc JSONB)");
+            stmt.execute("UPSERT INTO docs VALUES "
+                    + "(1, '\"abc\"'), "
+                    + "(2, '{\"a\": 1}'), "
+                    + "(3, '1.50'), "
+                    + "(4, 'true'), "
+                    + "(5, '[1, \"x\"]'), "
+                    + "(6, '\"{\\\"role\\\":\\\"admin\\\"}\"'), "
+                    + "(7, '\"\"'), "
+                    + "(8, NULL)");
+        }
+
+        startTask(baseConnectorConfig("jsonb-text-test", "jsonb_text_testdb", "public.docs"));
+
+        Map<Long, String> docs = new HashMap<>();
+        for (SourceRecord record : pollForRecords(8, 45)) {
+            Struct after = ((Struct) record.value()).getStruct("after");
+            docs.put(after.getInt64("id"), after.getString("doc"));
+        }
+        assertThat(docs).as("Should receive the eight seed rows").hasSize(8);
+
+        // A JSONB string is emitted as JSON text, like every other JSONB value.
+        assertThat(docs.get(1L)).isEqualTo("\"abc\"");
+        assertThat(docs.get(7L)).isEqualTo("\"\"");
+        assertThat(docs.get(3L)).isEqualTo("1.50");
+        assertThat(docs.get(4L)).isEqualTo("true");
+        assertThat(docs.get(8L)).isNull();
+
+        ObjectMapper mapper = new ObjectMapper();
+        assertThat(mapper.readTree(docs.get(2L))).isEqualTo(mapper.readTree("{\"a\": 1}"));
+        assertThat(mapper.readTree(docs.get(5L))).isEqualTo(mapper.readTree("[1, \"x\"]"));
+
+        // A string whose text is JSON stays a string for a consumer that parses the field.
+        JsonNode stringWithJsonText = mapper.readTree(docs.get(6L));
+        assertThat(stringWithJsonText.isTextual()).isTrue();
+        assertThat(stringWithJsonText.asText()).isEqualTo("{\"role\":\"admin\"}");
+    }
+
+    @Test
+    public void shouldStartWithBytesDefaultAndBase64BinaryHandling() throws Exception {
+        connection = openDatabase("bytes_default_b64_testdb");
+        createTableWithBytesDefaults();
+
+        Map<String, String> config = baseConnectorConfig("bytes-default-b64-test", "bytes_default_b64_testdb", "public.files");
+        config.put("binary.handling.mode", "base64");
+        startTask(config);
+
+        List<SourceRecord> records = pollForRecords(1, 45);
+        assertThat(records).as("Should receive the seed row").isNotEmpty();
+        Struct after = ((Struct) records.get(0).value()).getStruct("after");
+        Schema afterSchema = after.schema();
+
+        assertThat(afterSchema.field("b").schema().type()).isEqualTo(Schema.Type.STRING);
+        assertThat(afterSchema.field("b").schema().defaultValue()).isEqualTo("AQL/");
+        assertThat(afterSchema.field("x").schema().defaultValue()).isEqualTo("AQI=");
+        assertThat(afterSchema.field("t").schema().defaultValue()).isEqualTo("YWJj");
+        assertThat(afterSchema.field("e").schema().defaultValue()).isEqualTo("");
+        assertThat(after.getString("b")).isEqualTo("AQL/");
+        assertThat(after.getString("s")).isEqualTo("x");
+        assertSerializesWithSchemas(records.get(0));
+    }
+
+    @Test
+    public void shouldEmitBytesDefaultAsTheBytesOfTheDefault() throws Exception {
+        connection = openDatabase("bytes_default_testdb");
+        createTableWithBytesDefaults();
+
+        startTask(baseConnectorConfig("bytes-default-test", "bytes_default_testdb", "public.files"));
+
+        List<SourceRecord> records = pollForRecords(1, 45);
+        assertThat(records).as("Should receive the seed row").isNotEmpty();
+        Struct after = ((Struct) records.get(0).value()).getStruct("after");
+        Schema afterSchema = after.schema();
+
+        assertThat(afterSchema.field("b").schema().type()).isEqualTo(Schema.Type.BYTES);
+        assertThat(bytes(afterSchema.field("b").schema().defaultValue())).containsExactly(0x01, 0x02, 0xff);
+        assertThat(bytes(afterSchema.field("x").schema().defaultValue())).containsExactly(0x01, 0x02);
+        assertThat(bytes(afterSchema.field("t").schema().defaultValue())).containsExactly('a', 'b', 'c');
+        assertThat(bytes(afterSchema.field("e").schema().defaultValue())).isEmpty();
+        assertThat(bytes(after.get("b"))).containsExactly(0x01, 0x02, 0xff);
+        assertSerializesWithSchemas(records.get(0));
+    }
+
+    @Test
+    public void shouldEmitDecimalOfMoreThanAThousandDigits() throws Exception {
+        connection = openDatabase("long_decimal_testdb");
+        String digits = "1" + "0".repeat(1200);
+        String fraction = "0." + "0".repeat(1499) + "1";
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS amounts (id INT8 PRIMARY KEY, dec DECIMAL)");
+            stmt.execute("UPSERT INTO amounts VALUES (1, 12.5), (2, '" + digits + "'), (3, '" + fraction + "')");
+        }
+
+        startTask(baseConnectorConfig("long-decimal-test", "long_decimal_testdb", "public.amounts"));
+
+        Map<Long, String> amounts = new HashMap<>();
+        List<SourceRecord> records = pollForRecords(3, 45);
+        for (SourceRecord record : records) {
+            Struct after = ((Struct) record.value()).getStruct("after");
+            amounts.put(after.getInt64("id"), after.getString("dec"));
+        }
+        assertThat(amounts).as("Should receive the three seed rows").hasSize(3);
+        assertThat(amounts.get(1L)).isEqualTo("12.5");
+        assertThat(amounts.get(2L)).isEqualTo(digits);
+        assertThat(amounts.get(3L)).isEqualTo(fraction);
+        assertSerializesWithSchemas(records.get(1));
+    }
+
+    /**
+     * Infinity, a year before the common era, a year of more than four digits and the end of the day
+     * (debezium/dbz#3253). CockroachDB writes them in forms that the ISO formats do not read, and
+     * the fields of the Debezium time types have no infinity, for which the connector emits the values of
+     * the PostgreSQL connector.
+     */
+    @Test
+    public void shouldEmitTemporalValuesAtTheEdges() throws Exception {
+        connection = openDatabase("temporal_edges_testdb");
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE IF NOT EXISTS edges (id INT8 PRIMARY KEY, d DATE, ts TIMESTAMP, tstz TIMESTAMPTZ, t TIME, ttz TIMETZ, "
+                    + "d_inf DATE DEFAULT 'infinity', ts_ninf TIMESTAMP DEFAULT '-infinity', tstz_inf TIMESTAMPTZ DEFAULT 'infinity', "
+                    + "ts_bc TIMESTAMP DEFAULT '0044-03-15 12:00:00 BC', tstz_far TIMESTAMPTZ DEFAULT '10000-01-01 00:00:00+00', "
+                    + "t_end TIME DEFAULT '24:00:00')");
+            stmt.execute("UPSERT INTO edges (id, d, ts, tstz, t, ttz) VALUES "
+                    + "(1, 'infinity', 'infinity', 'infinity', '24:00:00', '24:00:00+00'), "
+                    + "(2, '-infinity', '-infinity', '-infinity', '00:00:00', '00:00:00-15:59'), "
+                    + "(3, '0044-03-15 BC', '0044-03-15 12:00:00 BC', '0044-03-15 12:00:00+00 BC', '23:59:59.999999', '24:00:00-15:59'), "
+                    + "(4, '10000-01-01', '10000-01-01 00:00:00', '10000-01-01 00:00:00+00', '12:00:00', '12:00:00+05:30'), "
+                    // The latest values: a DATE, a TIMESTAMP that the microseconds of the field can hold, a TIMESTAMPTZ.
+                    + "(5, '5874897-12-31', '294247-01-10 04:00:54.775806', '294276-12-31 23:59:59.999999+00', '12:00:00', '12:00:00+00'), "
+                    // The earliest values.
+                    + "(6, '4714-11-24 BC', '4714-11-24 00:00:00 BC', '4714-11-24 00:00:00+00 BC', '00:00:00.000001', '12:00:00-08')");
+        }
+
+        startTask(baseConnectorConfig("temporal-edges-test", "temporal_edges_testdb", "public.edges"));
+
+        Map<Long, Struct> rows = new HashMap<>();
+        List<SourceRecord> records = pollForRecords(6, 45);
+        for (SourceRecord record : records) {
+            Struct after = ((Struct) record.value()).getStruct("after");
+            rows.put(after.getInt64("id"), after);
+            assertSerializesWithSchemas(record);
+        }
+        assertThat(rows).as("Should receive the six seed rows").hasSize(6);
+
+        assertTemporalValues(rows.get(1L), 2146033979, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
+        assertTemporalValues(rows.get(2L), -2147472691, Long.MIN_VALUE, "-infinity", 0L, "00:00:00-15:59");
+        // The end of the day at an offset other than UTC is the same time of the day in a form that the type has.
+        assertTemporalValues(rows.get(3L), (int) LocalDate.of(-43, 3, 15).toEpochDay(), -63517780800000000L, "-0043-03-15T12:00:00Z",
+                86_399_999_999L, "00:00:00-15:59");
+        assertTemporalValues(rows.get(4L), (int) LocalDate.of(10000, 1, 1).toEpochDay(), 253402300800000000L, "+10000-01-01T00:00:00Z",
+                43_200_000_000L, "12:00:00+05:30");
+        assertTemporalValues(rows.get(5L), (int) LocalDate.of(5874897, 12, 31).toEpochDay(), Long.MAX_VALUE - 1, "+294276-12-31T23:59:59.999999Z",
+                43_200_000_000L, "12:00:00Z");
+        assertTemporalValues(rows.get(6L), (int) LocalDate.of(-4713, 11, 24).toEpochDay(),
+                LocalDateTime.of(-4713, 11, 24, 0, 0).toEpochSecond(ZoneOffset.UTC) * 1_000_000L, "-4713-11-24T00:00:00Z", 1L, "12:00:00-08:00");
+
+        // The defaults of the columns, in the schema and as the values of the rows.
+        Struct row = rows.get(1L);
+        Schema schema = row.schema();
+        assertThat(schema.field("d_inf").schema().defaultValue()).isEqualTo(2146033979);
+        assertThat(schema.field("ts_ninf").schema().defaultValue()).isEqualTo(Long.MIN_VALUE);
+        assertThat(schema.field("tstz_inf").schema().defaultValue()).isEqualTo("infinity");
+        assertThat(schema.field("ts_bc").schema().defaultValue()).isEqualTo(-63517780800000000L);
+        assertThat(schema.field("tstz_far").schema().defaultValue()).isEqualTo("+10000-01-01T00:00:00Z");
+        assertThat(schema.field("t_end").schema().defaultValue()).isEqualTo(86_400_000_000L);
+        assertThat(row.getInt32("d_inf")).isEqualTo(2146033979);
+        assertThat(row.getInt64("ts_ninf")).isEqualTo(Long.MIN_VALUE);
+        assertThat(row.getString("tstz_inf")).isEqualTo("infinity");
+        assertThat(row.getInt64("ts_bc")).isEqualTo(-63517780800000000L);
+        assertThat(row.getString("tstz_far")).isEqualTo("+10000-01-01T00:00:00Z");
+        assertThat(row.getInt64("t_end")).isEqualTo(86_400_000_000L);
+    }
+
+    private static void assertTemporalValues(Struct row, int date, long timestamp, String zonedTimestamp, long time, String zonedTime) {
+        assertThat(row).as("Should receive the row").isNotNull();
+        String id = "row " + row.getInt64("id");
+        assertThat(row.getInt32("d")).as("DATE of %s", id).isEqualTo(date);
+        assertThat(row.getInt64("ts")).as("TIMESTAMP of %s", id).isEqualTo(timestamp);
+        assertThat(row.getString("tstz")).as("TIMESTAMPTZ of %s", id).isEqualTo(zonedTimestamp);
+        assertThat(row.getInt64("t")).as("TIME of %s", id).isEqualTo(time);
+        assertThat(row.getString("ttz")).as("TIMETZ of %s", id).isEqualTo(zonedTime);
+    }
+
+    private void createTableWithBytesDefaults() throws Exception {
+        try (Statement stmt = connection.createStatement()) {
+            // Four ways to write the default of a BYTES column, and a column of another type with a default.
+            stmt.execute("CREATE TABLE IF NOT EXISTS files (id INT8 PRIMARY KEY, "
+                    + "b BYTES DEFAULT b'\\x01\\x02\\xff', "
+                    + "x BYTES DEFAULT x'0102', "
+                    + "t BYTES DEFAULT 'abc'::BYTES, "
+                    + "e BYTES DEFAULT b'', "
+                    + "s STRING DEFAULT 'x')");
+            stmt.execute("UPSERT INTO files (id) VALUES (1)");
+        }
+    }
+
+    private static byte[] bytes(Object value) {
+        assertThat(value).isNotNull();
+        return value instanceof ByteBuffer ? ((ByteBuffer) value).array() : (byte[]) value;
+    }
+
+    private static void assertSerializesWithSchemas(SourceRecord record) {
+        try (JsonConverter jsonConverter = new JsonConverter()) {
+            Map<String, Object> converterConfig = new HashMap<>();
+            converterConfig.put("schemas.enable", "true");
+            converterConfig.put("converter.type", "value");
+            jsonConverter.configure(converterConfig);
+            assertThat(jsonConverter.fromConnectData(record.topic(), record.valueSchema(), record.value())).isNotEmpty();
+        }
+    }
+}
