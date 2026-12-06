@@ -125,7 +125,10 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("TIMESTAMP", microTimestampMapper);
         register("TIMESTAMP WITHOUT TIME ZONE", microTimestampMapper);
 
-        Mapper zonedTimestampMapper = (c, v) -> CockroachDBTemporalConversions.normalizeZonedTimestamp(v.replace(' ', 'T'));
+        // CockroachDB writes the default of a TIMESTAMPTZ column in the time zone of the session, which is
+        // the time zone of the JVM. The default is moved to UTC, the offset that the value of an event has.
+        Mapper zonedTimestampMapper = (c, v) -> CockroachDBTemporalConversions
+                .normalizeZonedTimestampToUtc(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
         register("TIMESTAMPTZ", zonedTimestampMapper);
         register("TIMESTAMP WITH TIME ZONE", zonedTimestampMapper);
 
