@@ -14,6 +14,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
@@ -32,8 +33,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
  * Values that have to arrive as they are in the table: JSONB strings with their quotes
  * (debezium/dbz#3248), a BYTES column with a default under every {@code binary.handling.mode}
  * (debezium/dbz#3249), a DECIMAL of more than 1,000 digits (debezium/dbz#3250), the default of
- * a TIMESTAMPTZ column in UTC (debezium/dbz#3252), and temporal values at the edges of their types
- * (debezium/dbz#3253).
+ * a TIMESTAMPTZ column in UTC (debezium/dbz#3252), temporal values at the edges of their types
+ * (debezium/dbz#3253), and the defaults of the columns as the values that the events carry
+ * (debezium/dbz#3257).
  *
  * @author Virag Tripathi
  */
@@ -194,6 +196,102 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         finally {
             TimeZone.setDefault(timeZoneOfTheJvm);
         }
+    }
+
+    /**
+     * CockroachDB writes the default of a column as a constant of SQL (debezium/dbz#3257): a string
+     * with a quote, a backslash or a character that is not printable ASCII as an escape string, a bit string as
+     * {@code B'1010'}, a collated string with its collation, the default of an enum column with the name of its
+     * type, a DECIMAL without the scale of its column, and an infinite FLOAT as {@code +Inf}. The schema of the
+     * record has each default as the value that an event of the column carries. The row shows that value: it
+     * takes every default.
+     */
+    @Test
+    public void shouldWriteDefaultsAsTheValuesOfTheEvents() throws Exception {
+        connection = openDatabase("value_defaults_testdb");
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TYPE IF NOT EXISTS mood AS ENUM ('ok', 'it''s')");
+            stmt.execute("CREATE TABLE IF NOT EXISTS settings (id INT8 PRIMARY KEY, "
+                    + "s_plain STRING DEFAULT 'plain', "
+                    + "s_accent STRING DEFAULT 'caf\u00e9', "
+                    + "s_quote STRING DEFAULT 'it''s', "
+                    + "s_backslash STRING DEFAULT 'back\\slash', "
+                    + "s_tab STRING DEFAULT e'tab\\there', "
+                    + "s_emoji STRING DEFAULT '\ud83d\ude00', "
+                    + "v VARCHAR(20) DEFAULT 'Zo\u00eb', "
+                    + "c CHAR(5) DEFAULT 'ab', "
+                    + "coll STRING COLLATE en DEFAULT ('x' COLLATE en), "
+                    + "en mood DEFAULT 'ok', "
+                    + "en_quote mood DEFAULT 'it''s', "
+                    + "b BIT(4) DEFAULT B'1010', "
+                    + "vb VARBIT DEFAULT B'101', "
+                    + "d DECIMAL(10,2) DEFAULT 1.5, "
+                    + "d_whole DECIMAL(10,2) DEFAULT 100, "
+                    + "d_round DECIMAL(10,2) DEFAULT 1.555, "
+                    + "d_nan DECIMAL DEFAULT 'NaN', "
+                    + "d_inf DECIMAL DEFAULT 'Infinity', "
+                    + "d_ninf DECIMAL DEFAULT '-Infinity', "
+                    + "f_inf FLOAT8 DEFAULT 'Infinity', "
+                    + "f_ninf FLOAT8 DEFAULT '-Infinity', "
+                    + "f_nan FLOAT8 DEFAULT 'NaN', "
+                    + "r_inf FLOAT4 DEFAULT 'Infinity', "
+                    + "j JSONB DEFAULT '{\"name\": \"Zo\u00eb\", \"q\": \"it''s\"}', "
+                    + "g GEOGRAPHY DEFAULT 'POINT(-74 40.7)')");
+            stmt.execute("UPSERT INTO settings (id) VALUES (1)");
+        }
+
+        startTask(baseConnectorConfig("value-defaults-test", "value_defaults_testdb", "public.settings"));
+
+        List<SourceRecord> records = pollForRecords(1, 45);
+        assertThat(records).as("Should receive the seed row").isNotEmpty();
+        Struct after = ((Struct) records.get(0).value()).getStruct("after");
+        Schema schema = after.schema();
+
+        Map<String, Object> defaults = new LinkedHashMap<>();
+        defaults.put("s_plain", "plain");
+        defaults.put("s_accent", "caf\u00e9");
+        defaults.put("s_quote", "it's");
+        defaults.put("s_backslash", "back\\slash");
+        defaults.put("s_tab", "tab\there");
+        defaults.put("s_emoji", "\ud83d\ude00");
+        defaults.put("v", "Zo\u00eb");
+        // CockroachDB does not pad the CHAR(5) value of an event.
+        defaults.put("c", "ab");
+        defaults.put("coll", "x");
+        defaults.put("en", "ok");
+        defaults.put("en_quote", "it's");
+        defaults.put("b", "1010");
+        defaults.put("vb", "101");
+        defaults.put("d", "1.50");
+        defaults.put("d_whole", "100.00");
+        // CockroachDB rounds the default to the scale of the column when it stores it.
+        defaults.put("d_round", "1.56");
+        defaults.put("d_nan", "NaN");
+        defaults.put("d_inf", "Infinity");
+        defaults.put("d_ninf", "-Infinity");
+        defaults.put("f_inf", Double.POSITIVE_INFINITY);
+        defaults.put("f_ninf", Double.NEGATIVE_INFINITY);
+        defaults.put("f_nan", Double.NaN);
+        defaults.put("r_inf", Float.POSITIVE_INFINITY);
+        for (Map.Entry<String, Object> column : defaults.entrySet()) {
+            assertThat(after.get(column.getKey())).as("Value of %s", column.getKey()).isEqualTo(column.getValue());
+            assertThat(schema.field(column.getKey()).schema().defaultValue()).as("Default of %s", column.getKey()).isEqualTo(column.getValue());
+        }
+
+        // The default of a JSONB column is the JSON of the value. CockroachDB writes it with other white space
+        // than the value of an event has.
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode json = mapper.readTree(after.getString("j"));
+        assertThat(json.get("name").asText()).isEqualTo("Zo\u00eb");
+        assertThat(json.get("q").asText()).isEqualTo("it's");
+        assertThat(schema.field("j").schema().defaultValue()).isInstanceOf(String.class);
+        assertThat(mapper.readTree((String) schema.field("j").schema().defaultValue())).isEqualTo(json);
+
+        // CockroachDB writes the default of a spatial column as EWKB in hex, and an event carries GeoJSON:
+        // the column has no default in the schema.
+        assertThat(schema.field("g").schema().defaultValue()).isNull();
+        assertThat(mapper.readTree(after.getString("g")).get("type").asText()).isEqualTo("Point");
+        assertSerializesWithSchemas(records.get(0));
     }
 
     /**

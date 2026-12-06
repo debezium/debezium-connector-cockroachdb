@@ -5,7 +5,14 @@
  */
 package io.debezium.connector.cockroachdb;
 
+import java.io.ByteArrayOutputStream;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -16,6 +23,8 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -35,6 +44,14 @@ import io.debezium.relational.DefaultValueConverter;
  * {@code unique_rowid()}, etc.) are reported as empty so the database computes them
  * at insert time.</p>
  *
+ * <p>The default in the schema is the value that an event of the column carries. The text that
+ * the JDBC driver returns for a default is a constant of SQL, which is not always that value:
+ * CockroachDB writes a string with a quote, a backslash or a character that is not printable ASCII
+ * as an escape string ({@code e'it\'s'}, with a Unicode escape for a character that is not ASCII), a
+ * bit string as {@code B'1010'}, a collated string as {@code 'x' COLLATE en}, the default of an
+ * enum column with the name of its type ({@code 'ok'::public.mood}), a {@code DECIMAL} without
+ * the scale of its column, and an infinite {@code FLOAT} as {@code +Inf}.</p>
+ *
  * @author Virag Tripathi
  */
 public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
@@ -44,6 +61,18 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
     private static final Pattern CRDB_TYPE_ANNOTATION = Pattern.compile(":::[A-Za-z0-9_ ]+(\\[\\])?$");
     private static final Pattern PG_TYPE_CAST = Pattern.compile("::[A-Za-z0-9_ ]+(\\[\\])?$");
     private static final Pattern FUNCTION_CALL = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*\\s*\\(");
+
+    /** A part of the name of a type: in double quotes, or as it is, with the spaces of a name such as BIT VARYING. */
+    private static final String NAME_PART = "(?:\"(?:[^\"]|\"\")+\"|[A-Za-z_][A-Za-z0-9_$ ]*)";
+
+    /**
+     * What can follow a string that is a default by itself: a collation, and a cast to a type. Anything else
+     * makes the string a part of an expression.
+     */
+    private static final Pattern AFTER_LITERAL = Pattern.compile(
+            "\\s*(?:COLLATE\\s+(?:\"[^\"]+\"|[A-Za-z0-9_\\-]+))?\\s*(?::::?\\s*" + NAME_PART + "(?:\\." + NAME_PART + ")*"
+                    + "(?:\\(\\s*\\d+\\s*(?:,\\s*\\d+\\s*)?\\))?(?:\\[\\])*)?\\s*",
+            Pattern.CASE_INSENSITIVE);
 
     private static final Set<String> KEYWORD_DEFAULTS = new HashSet<>();
     static {
@@ -58,12 +87,14 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
     }
 
     private final Map<String, Mapper> mappers = new HashMap<>();
+    private final CockroachDBValueConverterProvider valueConverterProvider;
 
     public CockroachDBDefaultValueConverter() {
         this(new CockroachDBValueConverterProvider());
     }
 
     public CockroachDBDefaultValueConverter(CockroachDBValueConverterProvider valueConverterProvider) {
+        this.valueConverterProvider = valueConverterProvider;
         register("BOOL", (c, v) -> Boolean.parseBoolean(v));
         register("BOOLEAN", (c, v) -> Boolean.parseBoolean(v));
 
@@ -81,21 +112,33 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("INT64", (c, v) -> Long.parseLong(v));
         register("SERIAL", (c, v) -> Long.parseLong(v));
 
-        register("FLOAT4", (c, v) -> Float.parseFloat(v));
-        register("REAL", (c, v) -> Float.parseFloat(v));
+        // CockroachDB writes an infinite default as +Inf or -Inf, which Java does not read.
+        Mapper float4Mapper = (c, v) -> {
+            final Double special = specialFloat(v);
+            return special != null ? Float.valueOf(special.floatValue()) : Float.valueOf(Float.parseFloat(v));
+        };
+        register("FLOAT4", float4Mapper);
+        register("REAL", float4Mapper);
 
-        register("FLOAT8", (c, v) -> Double.parseDouble(v));
-        register("DOUBLE PRECISION", (c, v) -> Double.parseDouble(v));
-        register("FLOAT", (c, v) -> Double.parseDouble(v));
+        Mapper float8Mapper = (c, v) -> {
+            final Double special = specialFloat(v);
+            return special != null ? special : Double.valueOf(Double.parseDouble(v));
+        };
+        register("FLOAT8", float8Mapper);
+        register("DOUBLE PRECISION", float8Mapper);
+        register("FLOAT", float8Mapper);
 
         // DECIMAL/NUMERIC schemas are string-backed in CockroachDBValueConverterProvider
-        register("NUMERIC", (c, v) -> new BigDecimal(v).toPlainString());
-        register("DECIMAL", (c, v) -> new BigDecimal(v).toPlainString());
-        register("DEC", (c, v) -> new BigDecimal(v).toPlainString());
+        register("NUMERIC", CockroachDBDefaultValueConverter::decimalText);
+        register("DECIMAL", CockroachDBDefaultValueConverter::decimalText);
+        register("DEC", CockroachDBDefaultValueConverter::decimalText);
 
         Mapper passthroughString = (c, v) -> v;
         register("VARCHAR", passthroughString);
         register("CHAR", passthroughString);
+        // CHAR(n). CockroachDB does not pad the value of an event.
+        register("BPCHAR", passthroughString);
+        register("CITEXT", passthroughString);
         register("CHARACTER VARYING", passthroughString);
         register("TEXT", passthroughString);
         register("STRING", passthroughString);
@@ -105,8 +148,8 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("JSON", passthroughString);
         register("JSONB", passthroughString);
         register("INTERVAL", passthroughString);
-        register("GEOGRAPHY", passthroughString);
-        register("GEOMETRY", passthroughString);
+        // GEOGRAPHY and GEOMETRY get no default: CockroachDB writes the default as EWKB in hex, and an
+        // event carries GeoJSON.
         register("ENUM", passthroughString);
         register("BIT", passthroughString);
         register("VARBIT", passthroughString);
@@ -207,14 +250,12 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
             return Optional.empty();
         }
 
-        String stripped = stripTypeAnnotation(expr);
-
-        String upper = stripped.toUpperCase(Locale.ROOT);
-        if (KEYWORD_DEFAULTS.contains(upper) || isFunctionCall(stripped)) {
+        // A string, an escape string or a bit string. Anything else is a number, a keyword or a call.
+        final boolean literal = startsWithLiteral(expr);
+        final String stripped = literal ? null : stripTypeAnnotation(expr);
+        if (!literal && (KEYWORD_DEFAULTS.contains(stripped.toUpperCase(Locale.ROOT)) || isFunctionCall(stripped))) {
             return Optional.empty();
         }
-
-        String literal = unquote(stripped);
 
         String typeName = column.typeName();
         if (typeName == null) {
@@ -224,7 +265,10 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         String key = typeName.toUpperCase(Locale.ROOT);
         Mapper mapper = mappers.get(key);
         if (mapper == null && key.endsWith("[]")) {
-            // CRDB array defaults arrive as e.g. ARRAY['a','b']:::STRING[] — pass through as the raw literal
+            // CRDB array defaults arrive as e.g. ARRAY['a','b']:::STRING[] - pass through as the raw literal
+            mapper = (c, v) -> v;
+        }
+        if (mapper == null && literal && isStringOfAnotherType(column)) {
             mapper = (c, v) -> v;
         }
         if (mapper == null) {
@@ -233,7 +277,7 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         }
 
         try {
-            Object parsed = mapper.parse(column, literal);
+            Object parsed = mapper.parse(column, literal ? valueOfLiteral(expr, key) : stripped);
             return Optional.ofNullable(parsed);
         }
         catch (Exception e) {
@@ -244,20 +288,222 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         }
     }
 
+    /**
+     * Whether the column has a type with a name that the connector does not know and whose values are plain
+     * strings: an enumerated type. The type name of such a column is the name of the enumerated type, the JDBC
+     * driver reports the column as {@code VARCHAR}, and the connector emits the label.
+     */
+    private boolean isStringOfAnotherType(Column column) {
+        if (column.jdbcType() != Types.VARCHAR) {
+            return false;
+        }
+        final SchemaBuilder builder = valueConverterProvider.schemaBuilder(column);
+        if (builder == null) {
+            return false;
+        }
+        final Schema schema = builder.build();
+        return schema.type() == Schema.Type.STRING && schema.name() == null;
+    }
+
+    private static boolean startsWithLiteral(String expr) {
+        return expr.startsWith("'") || expr.startsWith("e'") || expr.startsWith("E'") || expr.startsWith("B'");
+    }
+
+    /**
+     * The value of a default that is a string, an escape string or a bit string, with nothing after it but
+     * a collation and a cast.
+     *
+     * @throws IllegalArgumentException if the text is no such default, so that the connector cannot tell the value
+     */
+    private static String valueOfLiteral(String expr, String typeName) {
+        final boolean escapes = expr.charAt(0) == 'e' || expr.charAt(0) == 'E';
+        final boolean bits = expr.charAt(0) == 'B';
+        if (bits && !"BIT".equals(typeName) && !"VARBIT".equals(typeName) && !"BIT VARYING".equals(typeName)) {
+            throw new IllegalArgumentException("A bit string for a column of another type");
+        }
+        final StringBuilder value = new StringBuilder();
+        // The bytes of \x and octal escapes, until a character follows them.
+        final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        int i = expr.charAt(0) == '\'' ? 1 : 2;
+        while (i < expr.length()) {
+            final char c = expr.charAt(i);
+            if (c == '\'') {
+                appendBytes(value, bytes);
+                if (!bits && i + 1 < expr.length() && expr.charAt(i + 1) == '\'') {
+                    value.append('\'');
+                    i += 2;
+                    continue;
+                }
+                if (!AFTER_LITERAL.matcher(expr.substring(i + 1)).matches()) {
+                    throw new IllegalArgumentException("A literal that is a part of an expression");
+                }
+                return value.toString();
+            }
+            if (escapes && c == '\\') {
+                i = appendEscape(expr, i + 1, value, bytes);
+                continue;
+            }
+            if (bits && c != '0' && c != '1') {
+                throw new IllegalArgumentException("Not a bit string");
+            }
+            appendBytes(value, bytes);
+            value.append(c);
+            i++;
+        }
+        throw new IllegalArgumentException("A literal without its end");
+    }
+
+    /**
+     * Reads the escape of an escape string that starts after the backslash at the given position, and returns
+     * the position after it. CockroachDB writes {@code \'}, {@code \\}, {@code \b}, {@code \f}, {@code \n},
+     * {@code \r}, {@code \t}, {@code \xHH} for another control character, and a Unicode escape of four or of
+     * eight hex digits for a character that is not ASCII. The other escapes are the ones that it reads in a
+     * statement.
+     */
+    private static int appendEscape(String expr, int position, StringBuilder value, ByteArrayOutputStream bytes) {
+        if (position >= expr.length()) {
+            throw new IllegalArgumentException("An escape without its character");
+        }
+        final char c = expr.charAt(position);
+        switch (c) {
+            case 'x':
+            case 'X': {
+                final int end = endOfDigits(expr, position + 1, 2, 16);
+                if (end == position + 1) {
+                    throw new IllegalArgumentException("An escape without its digits");
+                }
+                bytes.write(Integer.parseInt(expr.substring(position + 1, end), 16));
+                return end;
+            }
+            case 'u':
+            case 'U': {
+                final int digits = c == 'u' ? 4 : 8;
+                final int end = endOfDigits(expr, position + 1, digits, 16);
+                if (end != position + 1 + digits) {
+                    throw new IllegalArgumentException("An escape without its digits");
+                }
+                final int codePoint = Integer.parseUnsignedInt(expr.substring(position + 1, end), 16);
+                if (!Character.isValidCodePoint(codePoint)) {
+                    throw new IllegalArgumentException("No character");
+                }
+                appendBytes(value, bytes);
+                value.appendCodePoint(codePoint);
+                return end;
+            }
+            case '0':
+            case '1':
+            case '2':
+            case '3':
+            case '4':
+            case '5':
+            case '6':
+            case '7': {
+                final int end = endOfDigits(expr, position, 3, 8);
+                bytes.write(Integer.parseInt(expr.substring(position, end), 8) & 0xff);
+                return end;
+            }
+            default:
+                appendBytes(value, bytes);
+                value.append(escaped(c));
+                return position + 1;
+        }
+    }
+
+    private static char escaped(char c) {
+        switch (c) {
+            case 'a':
+                return 0x07;
+            case 'b':
+                return '\b';
+            case 'f':
+                return '\f';
+            case 'n':
+                return '\n';
+            case 'r':
+                return '\r';
+            case 't':
+                return '\t';
+            case 'v':
+                return 0x0b;
+            default:
+                // A quote, a backslash, and any other character stand for themselves.
+                return c;
+        }
+    }
+
+    /** The position after the digits of the given radix that start at the given position, at most {@code count} of them. */
+    private static int endOfDigits(String expr, int position, int count, int radix) {
+        int end = position;
+        while (end < expr.length() && end < position + count && Character.digit(expr.charAt(end), radix) >= 0) {
+            end++;
+        }
+        return end;
+    }
+
+    /** Appends the characters that the bytes of the escapes before this position are in UTF-8. */
+    private static void appendBytes(StringBuilder value, ByteArrayOutputStream bytes) {
+        if (bytes.size() == 0) {
+            return;
+        }
+        try {
+            value.append(StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes.toByteArray())));
+        }
+        catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Bytes that are no text", e);
+        }
+        bytes.reset();
+    }
+
+    /**
+     * The text of a DECIMAL default as the value of an event has it: in the scale of the column, rounded as
+     * CockroachDB rounds the default when it stores it, and {@code NaN}, {@code Infinity} and
+     * {@code -Infinity} for the values that are no numbers.
+     */
+    private static String decimalText(Column column, String text) {
+        switch (text.toLowerCase(Locale.ROOT)) {
+            case "nan":
+                return "NaN";
+            case "inf":
+            case "+inf":
+            case "infinity":
+            case "+infinity":
+                return "Infinity";
+            case "-inf":
+            case "-infinity":
+                return "-Infinity";
+            default:
+                final BigDecimal value = new BigDecimal(text);
+                return (column.scale().isPresent() ? value.setScale(column.scale().get(), RoundingMode.HALF_UP) : value).toPlainString();
+        }
+    }
+
+    /** NaN or an infinite value in one of the forms in which CockroachDB writes it, or null for a number. */
+    private static Double specialFloat(String text) {
+        switch (text.toLowerCase(Locale.ROOT)) {
+            case "nan":
+                return Double.NaN;
+            case "inf":
+            case "+inf":
+            case "infinity":
+            case "+infinity":
+                return Double.POSITIVE_INFINITY;
+            case "-inf":
+            case "-infinity":
+                return Double.NEGATIVE_INFINITY;
+            default:
+                return null;
+        }
+    }
+
     static String stripTypeAnnotation(String expr) {
         String s = CRDB_TYPE_ANNOTATION.matcher(expr).replaceFirst("");
         if (s.equals(expr)) {
             s = PG_TYPE_CAST.matcher(expr).replaceFirst("");
         }
         return s.trim();
-    }
-
-    static String unquote(String expr) {
-        if (expr.length() >= 2 && expr.charAt(0) == '\'' && expr.charAt(expr.length() - 1) == '\'') {
-            String inner = expr.substring(1, expr.length() - 1);
-            return inner.replace("''", "'");
-        }
-        return expr;
     }
 
     static boolean isFunctionCall(String expr) {
