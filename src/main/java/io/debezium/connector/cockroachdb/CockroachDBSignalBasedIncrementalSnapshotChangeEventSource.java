@@ -129,6 +129,37 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
         return super.getChangeRecordEmitter(partition, dataCollectionId, offsetContext, row);
     }
 
+    /**
+     * Reads a chunk, and opens the window of the chunk when the snapshot holds rows of it.
+     * <p>The snapshot holds the rows of a chunk until the window of the chunk closes. A change of such a row
+     * that arrives while the window is open drops the row: the change has the values of the row, and the row
+     * that the snapshot holds would put the values from before the change back when the chunk query has not
+     * seen the change.
+     * <p>The window of a chunk opens for every connector when the signal arrives that the snapshot wrote before
+     * it read the chunk. That tells a change that the chunk query has seen from a later one where every event
+     * arrives in the order of the changes. CockroachDB keeps that order among the events of one row only, and
+     * the signals are rows of another table. A change that the chunk query has not seen can arrive before the
+     * signal that opens the window, and the signal that closes a window can arrive before the one that opens
+     * it, which happens after a schema change of a table of the changefeed. The row from before the change is
+     * then emitted after the change, and a consumer that applies the records in their order ends with the
+     * values from before the change, or with a row that was deleted.
+     * <p>So the window is open from the read of the chunk. A change that the chunk query has seen drops its
+     * row then as well, which loses nothing: the change has the values of the row, and every later change
+     * follows it.
+     */
+    @Override
+    protected void readChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        readRowsOfChunk(partition, offsetContext);
+        if (context != null && !window.isEmpty()) {
+            context.openWindow(context.currentChunkId());
+        }
+    }
+
+    /** Reads a chunk as the incremental snapshot of every connector does. */
+    void readRowsOfChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        super.readChunk(partition, offsetContext);
+    }
+
     @Override
     protected Table refreshTableSchema(Table table) throws SQLException {
         LOGGER.debug("Refreshing table '{}' schema for incremental snapshot.", table.id());

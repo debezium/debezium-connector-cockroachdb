@@ -6,6 +6,8 @@
 package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.mock;
 
 import java.sql.Types;
 import java.util.HashMap;
@@ -13,18 +15,28 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
 
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
 import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
+import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotContext;
+import io.debezium.pipeline.source.spi.DataChangeEventListener;
+import io.debezium.pipeline.source.spi.SnapshotProgressListener;
+import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.util.Clock;
 
 import ch.qos.logback.classic.Level;
 import ch.qos.logback.classic.Logger;
@@ -37,6 +49,8 @@ import ch.qos.logback.core.read.ListAppender;
  * @author Virag Tripathi
  */
 public class CockroachDBIncrementalSnapshotTest {
+
+    private static final TableId NOTES = new TableId("testdb", "public", "notes");
 
     private CockroachDBConnectorConfig createConfig(Map<String, String> overrides) {
         Map<String, String> props = new HashMap<>();
@@ -334,6 +348,107 @@ public class CockroachDBIncrementalSnapshotTest {
             assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
                     .contains(" WHERE ((\"text\" > ? AND \"text\" IS NOT NULL)) AND NOT ")
                     .doesNotContain("\"text\" > ? OR \"text\" IS NULL");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A row that changes while the snapshot holds it (debezium/dbz#3260). CockroachDB orders the
+    // events of one row and not the events of different rows, so the signal that opens the window of a chunk
+    // can arrive after a change of a row of that chunk, and after the signal that closes the window.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void rowThatChangesBeforeTheSignalThatOpensTheWindowArrivesIsNotEmittedAsItWasRead() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+
+        // The window of the chunk before closes, and the snapshot reads the chunk with the rows 3 and 4.
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        // No signal of that chunk has arrived. This change of row 3 is one that the chunk query has not seen.
+        snapshot.processMessage(null, NOTES, SnapshotUnderTest.keyOf(3L), offsets);
+
+        assertThat(snapshot.keysToEmit()).containsExactly(4L);
+    }
+
+    @Test
+    public void rowOfAnotherTableThatChangesLeavesTheRowsThatTheSnapshotHolds() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+        snapshot.nextChunkHas(3L, 4L);
+
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+        // Another table has a row with the same key.
+        snapshot.processMessage(null, new TableId("testdb", "public", "accounts"), SnapshotUnderTest.keyOf(3L), offsets);
+
+        assertThat(snapshot.keysToEmit()).containsExactly(3L, 4L);
+    }
+
+    @Test
+    public void chunkWithoutRowsOpensNoWindow() throws Exception {
+        SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        context.startNewChunk();
+        OffsetContext offsets = offsetsWith(context);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
+
+        snapshot.closeWindow(null, context.currentChunkId() + "-close", offsets);
+
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+        assertThat(context.deduplicationNeeded()).isFalse();
+    }
+
+    private static OffsetContext offsetsWith(IncrementalSnapshotContext<TableId> context) {
+        OffsetContext offsets = mock(OffsetContext.class);
+        doReturn(context).when(offsets).getIncrementalSnapshotContext();
+        return offsets;
+    }
+
+    /** The snapshot source without the queries of a chunk, and with a look at the rows that it has read. */
+    private static final class SnapshotUnderTest extends CockroachDBSignalBasedIncrementalSnapshotChangeEventSource {
+
+        private static final Schema KEY = SchemaBuilder.struct().field("id", Schema.INT64_SCHEMA).build();
+
+        private int chunksRead;
+        private long[] nextChunk = new long[0];
+
+        @SuppressWarnings("unchecked")
+        SnapshotUnderTest(CockroachDBConnectorConfig config) {
+            super(config, mock(CockroachDBConnection.class), mock(EventDispatcher.class), mock(CockroachDBSchema.class), Clock.system(),
+                    mock(SnapshotProgressListener.class), mock(DataChangeEventListener.class), mock(NotificationService.class), List.of(NOTES));
+        }
+
+        static Struct keyOf(long id) {
+            return new Struct(KEY).put("id", id);
+        }
+
+        void hasRead(long id) {
+            window.put(keyOf(id), new Object[]{ id, "text" });
+        }
+
+        List<Long> keysToEmit() {
+            return window.keySet().stream().map(key -> key.getInt64("id")).collect(Collectors.toList());
+        }
+
+        /** The rows that the next read of a chunk returns. */
+        void nextChunkHas(long... ids) {
+            nextChunk = ids;
+        }
+
+        @Override
+        void readRowsOfChunk(CockroachDBPartition partition, OffsetContext offsetContext) {
+            chunksRead++;
+            context.startNewChunk();
+            for (long id : nextChunk) {
+                hasRead(id);
+            }
+            nextChunk = new long[0];
         }
     }
 
