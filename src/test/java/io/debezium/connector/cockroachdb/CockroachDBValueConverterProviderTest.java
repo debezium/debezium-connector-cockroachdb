@@ -523,4 +523,66 @@ public class CockroachDBValueConverterProviderTest {
             }
         }
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Columns that bound the chunks of an incremental snapshot (debezium/dbz#3243):
+    // the row has the value of a changefeed event together with the text that the next chunk
+    // query needs, and the record gets the value.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void recordOfASnapshotRowHasTheValueOfAColumnThatBoundsTheChunks() {
+        Table table = Table.editor()
+                .tableId(new TableId("defaultdb", "public", "events"))
+                .addColumn(Column.editor().name("at").type("TIMESTAMPTZ").jdbcType(Types.TIMESTAMP_WITH_TIMEZONE).optional(false).create())
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("note").type("STRING").jdbcType(Types.VARCHAR).optional(true).create())
+                .setPrimaryKeyNames("at", "id")
+                .create();
+        TableSchema tableSchema = schemaFor(table);
+        Object[] event = { "2026-06-08T09:01:45.883123Z", 7L, "n" };
+        Object[] snapshotRow = {
+                new SnapshotKeyValue("2026-06-08T09:01:45.883123Z", "2026-06-08T09:01:45.883123Z"),
+                new SnapshotKeyValue(7L, "7"),
+                "n" };
+
+        assertThat(tableSchema.keyFromColumnData(snapshotRow)).isEqualTo(tableSchema.keyFromColumnData(event));
+        assertThat(tableSchema.valueFromColumnData(snapshotRow)).isEqualTo(tableSchema.valueFromColumnData(event));
+        assertThat(tableSchema.keyFromColumnData(snapshotRow).getInt64("id")).isEqualTo(7L);
+    }
+
+    @Test
+    void converterOfEveryTypeTakesTheValueOfAColumnThatBoundsTheChunks() {
+        CockroachDBValueConverterProvider provider = new CockroachDBValueConverterProvider();
+        Map<String, Object> values = new HashMap<>();
+        values.put("BOOL", true);
+        values.put("INT2", (short) 2);
+        values.put("INT4", 4);
+        values.put("INT8", 8L);
+        values.put("FLOAT8", 1.5d);
+        values.put("DECIMAL", "1.50");
+        values.put("STRING", "text");
+        values.put("UUID", "123e4567-e89b-12d3-a456-426614174000");
+        values.put("TIMESTAMP", "2026-06-08T11:01:45.883123");
+        values.put("TIMESTAMPTZ", "2026-06-08T09:01:45.883123Z");
+        values.put("TIME", "11:01:45.883123");
+        values.put("TIMETZ", "11:01:45.883123+02:00");
+        values.put("DATE", "2026-06-08");
+        values.put("BYTES", new byte[]{ 1, 2 });
+        values.put("JSONB", "{\"a\": 1}");
+        values.put("crdb_internal_region", "us-east1");
+
+        values.forEach((type, value) -> {
+            Column column = column(type);
+            Field field = new Field("test_col", 0, provider.schemaBuilder(column).build());
+            ValueConverter converter = provider.converter(column, field);
+            assertThat(converter.convert(new SnapshotKeyValue(value, "text of the bound"))).as(type).isEqualTo(converter.convert(value));
+            assertThat(converter.convert(value)).as(type).isNotNull();
+        });
+    }
+
+    private ValueConverter converterOf(String typeName) {
+        Column column = column(typeName);
+        return provider.converter(column, new Field("test_col", 0, provider.schemaBuilder(column).build()));
+    }
 }
