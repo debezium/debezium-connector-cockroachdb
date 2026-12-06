@@ -447,18 +447,20 @@ public class CockroachDBDefaultValueConverterTest {
     }
 
     @Test
-    public void shouldLeaveOutInfiniteFloatDefault() {
-        // The Debezium JDBC sink fails when it writes an infinite default into the definition of a column.
+    public void shouldLeaveOutInfiniteAndNaNFloatDefault() {
+        // The Debezium JDBC sink fails when it writes an infinite or NaN default into the definition of a column.
         Column float8 = column("float8", Types.DOUBLE);
         assertThat(converter.parseDefaultValue(float8, "+Inf")).isEmpty();
         assertThat(converter.parseDefaultValue(float8, "-Inf")).isEmpty();
-        assertThat(converter.parseDefaultValue(float8, "NaN")).contains(Double.NaN);
+        assertThat(converter.parseDefaultValue(float8, "NaN")).isEmpty();
         assertThat(converter.parseDefaultValue(float8, "-1.5")).contains(-1.5d);
         assertThat(converter.parseDefaultValue(float8, "1e+300")).contains(1e300d);
         Column float4 = column("float4", Types.REAL);
         assertThat(converter.parseDefaultValue(float4, "+Inf")).isEmpty();
         assertThat(converter.parseDefaultValue(float4, "-Inf")).isEmpty();
-        assertThat(converter.parseDefaultValue(float4, "NaN")).contains(Float.NaN);
+        assertThat(converter.parseDefaultValue(float4, "NaN")).isEmpty();
+        // A default that a FLOAT4 cannot hold is infinite in the row.
+        assertThat(converter.parseDefaultValue(float4, "1e+39")).isEmpty();
         assertThat(converter.parseDefaultValue(float4, "0.1")).contains(0.1f);
     }
 
