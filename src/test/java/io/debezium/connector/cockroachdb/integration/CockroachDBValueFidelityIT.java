@@ -270,16 +270,16 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         defaults.put("d_nan", "NaN");
         defaults.put("d_inf", "Infinity");
         defaults.put("d_ninf", "-Infinity");
-        defaults.put("f_nan", Double.NaN);
         for (Map.Entry<String, Object> column : defaults.entrySet()) {
             assertThat(after.get(column.getKey())).as("Value of %s", column.getKey()).isEqualTo(column.getValue());
             assertThat(schema.field(column.getKey()).schema().defaultValue()).as("Default of %s", column.getKey()).isEqualTo(column.getValue());
         }
 
-        // The row has the infinite defaults, and the schema has none for them.
+        // The row has the defaults that are infinite or NaN, and the schema has none for them.
         Map<String, Object> infinite = new LinkedHashMap<>();
         infinite.put("f_inf", Double.POSITIVE_INFINITY);
         infinite.put("f_ninf", Double.NEGATIVE_INFINITY);
+        infinite.put("f_nan", Double.NaN);
         infinite.put("r_inf", Float.POSITIVE_INFINITY);
         for (Map.Entry<String, Object> column : infinite.entrySet()) {
             assertThat(after.get(column.getKey())).as("Value of %s", column.getKey()).isEqualTo(column.getValue());

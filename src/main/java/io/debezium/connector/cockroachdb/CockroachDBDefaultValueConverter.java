@@ -123,25 +123,22 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("INT64", (c, v) -> Long.parseLong(v));
         register("SERIAL", (c, v) -> Long.parseLong(v));
 
-        // CockroachDB writes an infinite default as +Inf or -Inf. A column with such a default has no default
-        // in the schema: the Debezium JDBC sink fails when it writes an infinite default into the definition
-        // of a column that it creates.
+        // CockroachDB writes an infinite default as +Inf or -Inf. A column whose default is infinite or NaN has
+        // no default in the schema: the Debezium JDBC sink fails when it writes such a default into the
+        // definition of a column that it creates. A default that a FLOAT4 cannot hold (1e+39) is infinite in
+        // the row.
         Mapper float4Mapper = (c, v) -> {
             final Double special = specialFloat(v);
-            if (special == null) {
-                return Float.valueOf(Float.parseFloat(v));
-            }
-            return special.isInfinite() ? null : Float.valueOf(special.floatValue());
+            final float value = special != null ? special.floatValue() : Float.parseFloat(v);
+            return Float.isFinite(value) ? Float.valueOf(value) : null;
         };
         register("FLOAT4", float4Mapper);
         register("REAL", float4Mapper);
 
         Mapper float8Mapper = (c, v) -> {
             final Double special = specialFloat(v);
-            if (special == null) {
-                return Double.valueOf(Double.parseDouble(v));
-            }
-            return special.isInfinite() ? null : special;
+            final double value = special != null ? special.doubleValue() : Double.parseDouble(v);
+            return Double.isFinite(value) ? Double.valueOf(value) : null;
         };
         register("FLOAT8", float8Mapper);
         register("DOUBLE PRECISION", float8Mapper);
