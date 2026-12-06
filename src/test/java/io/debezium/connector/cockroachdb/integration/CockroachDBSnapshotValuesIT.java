@@ -14,6 +14,7 @@ import java.sql.Statement;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -32,18 +33,27 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import io.debezium.connector.cockroachdb.CockroachDBSignalBasedIncrementalSnapshotChangeEventSource;
+import io.debezium.junit.logging.LogInterceptor;
+
 /**
  * The rows of an incremental snapshot (debezium/dbz#3243). The connector reads them with a query,
  * and it reads the events of the same rows from a changefeed. Both have to give the same record, and the
  * snapshot has to read every row, whatever the type of the key that bounds its chunks, and also when it
- * loses its connection (debezium/dbz#3254).
+ * loses its connection (debezium/dbz#3254) and when the table gets other columns
+ * (debezium/dbz#3259).
  *
  * @author Virag Tripathi
  */
 public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
 
+    /** The value that the tests of a column change give row 6 while the snapshot runs. */
+    private static final String CHANGED_VALUE = "a6 updated";
+
     private Connection connection;
     private TimeZone timeZoneOfTheJvm;
+    /** The log of the incremental snapshot of the connector, of the last snapshot during which statements ran. */
+    private LogInterceptor snapshotLogs;
 
     /**
      * The JDBC driver opens a session in the time zone of the JVM, and builds a {@code java.sql.Timestamp} in
@@ -405,29 +415,177 @@ public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
     }
 
     /**
+     * A table can lose a column while its incremental snapshot runs
+     * (debezium/dbz#3259). CockroachDB does not accept the name of the column from the start
+     * of the statement, and the connector reads the definition of a table again only when an event differs
+     * from the definition that it has. The snapshot has to read the rest of the table.
+     */
+    @Test
+    public void shouldReadEveryRowWhenTheTableLosesAColumnDuringTheSnapshot() throws Exception {
+        List<SourceRecord> records = snapshotDuringWhich("snapshot-drop-column-test", "snapshot_drop_column_testdb", 6,
+                "ALTER TABLE s_rows DROP COLUMN c",
+                "UPDATE s_rows SET a = '" + CHANGED_VALUE + "' WHERE id = 6");
+
+        assertEveryRowAfterTheColumnChange(records, 6);
+        for (SourceRecord record : records) {
+            Struct after = ((Struct) record.value()).getStruct("after");
+            if (after.getInt64("id") > 2 && isIncrementalSnapshotRead(record)) {
+                // The first chunk has the rows 1 and 2, and the statement waits for the query of that chunk.
+                assertThat(after.schema().field("c") == null ? null : after.get("c"))
+                        .as("The dropped column of row %s, which the snapshot read after the statement", after.getInt64("id")).isNull();
+            }
+        }
+    }
+
+    /**
+     * A table can get a column while its incremental snapshot runs (debezium/dbz#3259).
+     * The connector reads the definition again for the first event that has the column, and the rows that
+     * the snapshot holds then were read with the definition from before.
+     * <p>The first event with the column arrives some seconds after the start of the statement. Measured with
+     * a table of six rows: about seven seconds on v25.4.22, where the changefeed delivers no signal of the
+     * snapshot meanwhile, so that the snapshot waits, and about nine seconds on v26.4.2, where the snapshot
+     * goes on and has ended after eight. The table has rows for twelve chunks, each of which takes two
+     * seconds, so that the snapshot holds rows when the event arrives.
+     */
+    @Test
+    public void shouldReadEveryRowWhenTheTableGetsAColumnDuringTheSnapshot() throws Exception {
+        final int rows = 24;
+        List<SourceRecord> records = snapshotDuringWhich("snapshot-add-column-test", "snapshot_add_column_testdb", rows,
+                "ALTER TABLE s_rows ADD COLUMN extra INT8",
+                "UPDATE s_rows SET a = '" + CHANGED_VALUE + "', extra = 60 WHERE id = 6");
+
+        assertThat(snapshotLogs.containsMessage("has changed while its incremental snapshot runs"))
+                .as("The connector has read the definition with the new column while the snapshot held rows that it had read without it").isTrue();
+        assertEveryRowAfterTheColumnChange(records, rows);
+        Struct last = ((Struct) records.get(records.size() - 1).value()).getStruct("after");
+        assertThat(last.schema().field("extra")).as("The column that the table got, in the last record").isNotNull();
+        records.stream().map(record -> ((Struct) record.value()).getStruct("after")).filter(after -> after.getInt64("id") == 6 && after.schema().field("extra") != null)
+                .forEach(after -> assertThat(after.get("extra")).as("The new column of row 6").isEqualTo(60L));
+    }
+
+    /**
+     * Runs an incremental snapshot of a table with the given number of rows in chunks of two rows, and the
+     * given statements while the query of the first chunk runs. The last statement changes row 6. Returns the
+     * records of the table from the start of the snapshot until the snapshot has ended and the event of the
+     * change of row 6 has arrived, which has to happen without a failure.
+     */
+    private List<SourceRecord> snapshotDuringWhich(String scenario, String database, int numberOfRows, String... statements) throws Exception {
+        connection = openDatabase(database);
+        sql("CREATE TABLE s_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        sql("CREATE TABLE s_rows (id INT8 PRIMARY KEY, a STRING, b INT8 NOT NULL DEFAULT 0, c STRING)");
+        sql("INSERT INTO s_rows SELECT g, 'a' || g, 10 + g, 'c' || g FROM generate_series(1, " + numberOfRows + ") AS g");
+        Map<String, Integer> rows = Map.of("s_rows", numberOfRows);
+
+        Map<String, String> config = baseConnectorConfig(scenario, database, "public.s_signal,public.s_rows");
+        config.put("signal.data.collection", database + ".public.s_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        // The snapshot and the actions of its signals.
+        LogInterceptor logs = new LogInterceptor("io.debezium.pipeline");
+        snapshotLogs = new LogInterceptor(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        startTask(config);
+        assertThat(rowsOf(collect(record -> !isIncrementalSnapshotRead(record), rows, 90)))
+                .as("The initial scan of the changefeed delivers every row").isEqualTo(rows);
+
+        // The condition makes a chunk query take a second for every row, so that the statements start while
+        // the query of the first chunk runs.
+        sql("INSERT INTO s_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": [\"" + database + ".public.s_rows\"], "
+                + "\"type\": \"incremental\", \"additional-conditions\": [{\"data-collection\": \"" + database
+                + ".public.s_rows\", \"filter\": \"pg_sleep(1.0)\"}]}')");
+        assertThat(sessionThatRuns("LIKE '%LIMIT 2%'")).as("The session that runs the query of a chunk").isNotNull();
+        long start = System.currentTimeMillis();
+        for (String statement : statements) {
+            sql(statement);
+        }
+        LOGGER.info("The statements during the snapshot took {} ms", System.currentTimeMillis() - start);
+
+        String finished = "incremental snapshotting of table '" + database + ".public.s_rows' finished";
+        List<SourceRecord> records = new ArrayList<>();
+        // A schema change waits for the queries that run on the table, so the statements can end after the
+        // snapshot, and CockroachDB delivers the events after a schema change late. The rows of the last chunk
+        // are emitted before the query that finds no more rows.
+        boolean changed = false;
+        for (int i = 0, afterTheEnd = 0; i < 240 && afterTheEnd < 3; i++) {
+            if (changed && logs.containsMessage(finished)) {
+                afterTheEnd++;
+            }
+            for (SourceRecord record : pollForRecords(1, 1)) {
+                if (record.value() instanceof Struct value && value.schema().field("after") != null && value.getStruct("after") != null
+                        && "s_rows".equals(value.getStruct("source").getString("table"))) {
+                    records.add(record);
+                    changed |= !isIncrementalSnapshotRead(record) && CHANGED_VALUE.equals(value.getStruct("after").getString("a"));
+                }
+            }
+        }
+        assertThat(changed).as("The change of row 6 has arrived").isTrue();
+        assertThat(logs.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        assertThat(logs.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
+        assertThat(logs.containsMessage("failed. Skipping it")).as("The snapshot has given up the table").isFalse();
+        assertThat(logs.containsMessage("may not have been processed")).as("A signal of the snapshot has failed").isFalse();
+        return records;
+    }
+
+    /**
+     * Every row has a record since the start of the snapshot, as a row of the snapshot or as a change, and the
+     * last record of every row has the values of the row.
+     */
+    private static void assertEveryRowAfterTheColumnChange(List<SourceRecord> records, int rows) {
+        Map<Long, Struct> lastOfRow = new TreeMap<>();
+        Set<Long> readBySnapshot = new TreeSet<>();
+        for (SourceRecord record : records) {
+            Struct after = ((Struct) record.value()).getStruct("after");
+            lastOfRow.put(after.getInt64("id"), after);
+            if (isIncrementalSnapshotRead(record)) {
+                readBySnapshot.add(after.getInt64("id"));
+            }
+        }
+        List<Long> everyRow = new ArrayList<>();
+        for (long id = 1; id <= rows; id++) {
+            everyRow.add(id);
+        }
+        assertThat(lastOfRow.keySet()).as("The rows that have a record since the start of the snapshot").containsExactlyElementsOf(everyRow);
+        // A change of a row during the snapshot can take the place of its row of the snapshot. The first chunk
+        // is read before any change.
+        assertThat(readBySnapshot).as("The rows that the snapshot has read").contains(1L, 2L);
+        lastOfRow.forEach((id, after) -> {
+            assertThat(after.getString("a")).as("a of row %s", id).isEqualTo(id == 6 ? CHANGED_VALUE : "a" + id);
+            assertThat(after.getInt64("b")).as("b of row %s", id).isEqualTo(10 + id);
+        });
+    }
+
+    /**
      * Waits for a session that runs a query with the condition of the snapshot and with the given text, and
      * closes it. Returns whether there was one within half a minute.
      */
     private boolean closeTheSessionThatRuns(String text) throws Exception {
+        String session = sessionThatRuns(text);
+        if (session == null) {
+            return false;
+        }
+        try (Statement statement = connection.createStatement()) {
+            statement.execute("CANCEL SESSION IF EXISTS '" + session + "'");
+        }
+        return true;
+    }
+
+    /**
+     * Waits for a session that runs a query with the condition of the snapshot and with the given text.
+     * Returns its id, or {@code null} when there was none within half a minute.
+     */
+    private String sessionThatRuns(String text) throws Exception {
         // The statement that looks for the session has the text of the condition, too.
         String sessions = "SELECT session_id FROM [SHOW CLUSTER SESSIONS] WHERE active_queries LIKE '%pg_sleep%' AND active_queries " + text
                 + " AND active_queries NOT LIKE '%SHOW CLUSTER SESSIONS%'";
         try (Statement statement = connection.createStatement()) {
             for (int i = 0; i < 600; i++) {
-                String session = null;
                 try (ResultSet found = statement.executeQuery(sessions)) {
                     if (found.next()) {
-                        session = found.getString(1);
+                        return found.getString(1);
                     }
-                }
-                if (session != null) {
-                    statement.execute("CANCEL SESSION IF EXISTS '" + session + "'");
-                    return true;
                 }
                 Thread.sleep(50);
             }
         }
-        return false;
+        return null;
     }
 
     /**

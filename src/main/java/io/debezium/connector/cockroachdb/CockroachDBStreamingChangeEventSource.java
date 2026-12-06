@@ -72,6 +72,7 @@ import io.debezium.data.Envelope;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.monitor.OffsetActivityMonitor;
 import io.debezium.pipeline.monitor.OffsetActivityMonitorService;
+import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotChangeEventSource;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.Column;
@@ -2803,7 +2804,11 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // "every column absent" and trigger a refresh per delete (debezium/dbz#2322).
             JsonNode dataNode = !afterNode.isMissingNode() && !afterNode.isNull() ? afterNode : beforeNode;
             if (dataNode != null && !dataNode.isMissingNode() && !dataNode.isNull()) {
-                tableObj = definitionFor(table, tableObj, definitionRead, payloadNode, dataNode);
+                final Table read = definitionFor(table, tableObj, definitionRead, payloadNode, dataNode);
+                if (read != null && !read.equals(tableObj)) {
+                    definitionChanged(table, offsetContext);
+                }
+                tableObj = read;
             }
 
             // The changefeed message key carries the primary key columns for every event,
@@ -3930,6 +3935,22 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     /** The time for {@link #DEFINITION_READ_INTERVAL_NANOS}. A test sets it. */
     long nanoTime() {
         return System.nanoTime();
+    }
+
+    /**
+     * Tells the incremental snapshot that the connector has read another definition of a table. A snapshot of
+     * that table holds the rows of a chunk until the window of the chunk closes, with their values in the
+     * places of the columns that the table had when the chunk was read, and it emits them with the definition
+     * that the table has then. So it reads the chunk again (see
+     * {@link CockroachDBSignalBasedIncrementalSnapshotChangeEventSource#processSchemaChange}). This happens
+     * before the event that showed the change is emitted, as for a connector that gets a schema change as an
+     * event of its own.
+     */
+    private void definitionChanged(TableId table, CockroachDBOffsetContext offsetContext) throws InterruptedException {
+        final IncrementalSnapshotChangeEventSource<CockroachDBPartition, TableId> snapshot = dispatcher.getIncrementalSnapshotChangeEventSource();
+        if (snapshot != null) {
+            snapshot.processSchemaChange(currentPartition, offsetContext, table);
+        }
     }
 
     /**
