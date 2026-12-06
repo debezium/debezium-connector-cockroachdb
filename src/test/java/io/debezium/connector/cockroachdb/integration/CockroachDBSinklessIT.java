@@ -40,6 +40,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
 import io.debezium.connector.common.BaseSourceTask;
+import io.debezium.junit.logging.LogInterceptor;
 
 import ch.qos.logback.classic.LoggerContext;
 import ch.qos.logback.classic.spi.ILoggingEvent;
@@ -339,6 +340,95 @@ public class CockroachDBSinklessIT {
 
         pollUntil(allRecords, 60, () -> countOp(allRecords, "c") >= 1);
         assertThat(countOp(allRecords, "c")).as("The inserted row should arrive as a create").isGreaterThanOrEqualTo(1L);
+    }
+
+    /**
+     * CockroachDB orders the events of one row and not the events of different rows. The signals of an
+     * incremental snapshot are rows of another table than the one that the snapshot reads, so a change of a
+     * row can arrive before the signal that opens the window of its chunk, and the signal that closes a window
+     * can arrive before the one that opens it: after a schema change of a table of the changefeed, CockroachDB
+     * sends the events since that change in the order of their keys (debezium/dbz#3260).
+     * A row that the snapshot read before a change of the row must not be emitted after that change. A row
+     * that it read before the table lost a column has to have its values
+     * (debezium/dbz#3259).
+     */
+    @Test
+    public void shouldNotEmitARowOfAnIncrementalSnapshotAfterANewerChangeOfTheRow() throws Exception {
+        // The table of the rows is the older one, so that its events come before the signals in the order of
+        // the keys.
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("CREATE TABLE sinkless_window_rows (id INT8 PRIMARY KEY, a STRING, b INT8 NOT NULL DEFAULT 0, c STRING)");
+            stmt.execute("INSERT INTO sinkless_window_rows VALUES (1, 'a1', 11, 'c1'), (2, 'a2', 12, 'c2'), (3, 'a3', 13, 'c3'), "
+                    + "(4, 'a4', 14, 'c4'), (5, 'a5', 15, 'c5'), (6, 'a6', 16, 'c6')");
+            stmt.execute("CREATE TABLE sinkless_window_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        }
+        final Map<String, String> config = sinklessConfig();
+        config.put("table.include.list", "public.sinkless_window_signal,public.sinkless_window_rows");
+        config.put("signal.data.collection", DATABASE_NAME + ".public.sinkless_window_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        // The snapshot and the actions of its signals.
+        final LogInterceptor logs = new LogInterceptor("io.debezium.pipeline");
+        startTask(config);
+
+        final List<SourceRecord> scanned = new ArrayList<>();
+        pollUntil(scanned, 60, () -> countOp(scanned, "r") >= 6);
+        assertThat(countOp(scanned, "r")).as("The initial scan should deliver every row").isGreaterThanOrEqualTo(6L);
+
+        try (Statement stmt = connection.createStatement()) {
+            // The condition makes a chunk query take a second for every row.
+            stmt.execute("INSERT INTO sinkless_window_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": [\"" + DATABASE_NAME
+                    + ".public.sinkless_window_rows\"], \"type\": \"incremental\", \"additional-conditions\": [{\"data-collection\": \""
+                    + DATABASE_NAME + ".public.sinkless_window_rows\", \"filter\": \"pg_sleep(1.0)\"}]}')");
+            assertThat(aChunkQueryRuns(stmt)).as("The query of the first chunk runs").isTrue();
+            // The statement waits for the query of the first chunk, which has the rows 1 and 2. Its end is a
+            // schema change of the changefeed, and the snapshot is reading the next chunk by then.
+            stmt.execute("ALTER TABLE sinkless_window_rows DROP COLUMN b");
+            assertThat(aChunkQueryRuns(stmt)).as("The query of a later chunk runs").isTrue();
+            // A change that the query that is running does not see.
+            stmt.execute("UPDATE sinkless_window_rows SET a = 'a3 new' WHERE id = 3");
+        }
+
+        final String finished = "incremental snapshotting of table '" + DATABASE_NAME + ".public.sinkless_window_rows' finished";
+        final List<SourceRecord> records = new ArrayList<>();
+        pollUntil(records, 120, () -> logs.containsMessage(finished));
+        // The rows of the last chunk are emitted before the query that finds no more rows.
+        pollUntil(records, 3, () -> false);
+
+        assertThat(logs.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        assertThat(logs.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
+        assertThat(logs.containsMessage("failed. Skipping it")).as("The snapshot has given up the table").isFalse();
+        assertThat(logs.containsMessage("may not have been processed")).as("A signal of the snapshot has failed").isFalse();
+        final Map<Long, Struct> lastOfRow = new HashMap<>();
+        for (SourceRecord record : records) {
+            if (!record.topic().endsWith(".sinkless_window_rows") || !(record.value() instanceof Struct) || ((Struct) record.value()).getStruct("after") == null) {
+                continue;
+            }
+            final Struct after = ((Struct) record.value()).getStruct("after");
+            final long id = after.getInt64("id");
+            lastOfRow.put(id, after);
+            assertThat(after.getString("c")).as("c of row %s in the record %s", id, record.value()).isEqualTo("c" + id);
+        }
+        assertThat(lastOfRow.keySet()).as("The rows that have a record since the start of the snapshot").containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 5L, 6L);
+        lastOfRow.forEach((id, after) -> assertThat(after.getString("a")).as("a of row %s in its last record", id).isEqualTo(id == 3 ? "a3 new" : "a" + id));
+    }
+
+    /**
+     * Waits for a session that runs a chunk query with the condition of the snapshot. Returns whether there
+     * was one within half a minute.
+     */
+    private static boolean aChunkQueryRuns(Statement statement) throws Exception {
+        // The statement that looks for the session has the text of the condition, too.
+        final String sessions = "SELECT session_id FROM [SHOW CLUSTER SESSIONS] WHERE active_queries LIKE '%pg_sleep%' "
+                + "AND active_queries LIKE '%LIMIT 2%' AND active_queries NOT LIKE '%SHOW CLUSTER SESSIONS%'";
+        for (int i = 0; i < 600; i++) {
+            try (ResultSet found = statement.executeQuery(sessions)) {
+                if (found.next()) {
+                    return true;
+                }
+            }
+            Thread.sleep(50);
+        }
+        return false;
     }
 
     private static boolean isInsertedItem(SourceRecord record) {
