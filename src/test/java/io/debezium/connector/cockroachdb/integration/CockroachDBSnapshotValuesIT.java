@@ -15,12 +15,15 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 
 import org.apache.kafka.connect.data.Field;
 import org.apache.kafka.connect.data.Struct;
@@ -155,6 +158,93 @@ public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
         assertThat(snapshot.get("v_events").keySet())
                 .as("CockroachDB reads a time without a time zone in the condition of a snapshot as UTC")
                 .containsExactly(2L, 3L);
+    }
+
+    @Test
+    public void shouldReadEveryRowWhateverTheTypeOfTheKey() throws Exception {
+        String database = "snapshot_keys_testdb";
+        connection = openDatabase(database);
+        sql("CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy', 'calm', 'tired')");
+        sql("CREATE TABLE k_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+
+        // The type of the key of every table, and the keys of its rows.
+        Map<String, List<String>> keys = new LinkedHashMap<>();
+        keys.put("INT8", List.of("1", "2", "3", "10", "-5", "9223372036854775807", "-9223372036854775808"));
+        keys.put("STRING", List.of("'a'", "'B'", "''", "'it''s'", "'a b'", "e'\\u00e9'", "'{x}'"));
+        keys.put("STRING COLLATE en", List.of("'a' COLLATE en", "'B' COLLATE en", "'c' COLLATE en", "'D' COLLATE en", "'e' COLLATE en"));
+        keys.put("UUID", List.of("'00000000-0000-0000-0000-000000000001'", "'ffffffff-ffff-ffff-ffff-ffffffffffff'",
+                "'123e4567-e89b-12d3-a456-426614174000'", "'223e4567-e89b-12d3-a456-426614174000'", "'323e4567-e89b-12d3-a456-426614174000'"));
+        keys.put("DECIMAL", List.of("1", "1.10", "-5", "1E+30", "1E-7", "'NaN'", "'Infinity'"));
+        // The driver returns a FLOAT4 as a float, which is not the value any more when it is bound.
+        keys.put("FLOAT4", List.of("1.5", "0.1", "3.4e38", "2", "3"));
+        // With the values at the edges of the temporal types (debezium/dbz#3253): infinity, a year
+        // before the common era, a year of more than four digits and the end of the day.
+        keys.put("DATE", List.of("'2026-06-08'", "'2026-06-09'", "'1970-01-01'", "'1969-12-31'", "'2026-03-08'", "'infinity'", "'-infinity'",
+                "'0044-03-15 BC'", "'10000-01-01'"));
+        // Times that the time zone of the JVM does not have: the clock goes from 02:00 to 03:00 on that day.
+        keys.put("TIMESTAMP", List.of("'2026-03-08 02:30:00'", "'2026-03-08 02:45:00'", "'2026-03-08 03:15:00'", "'2026-03-08 03:40:00'",
+                "'2026-03-08 04:10:00'", "'2026-06-08 11:01:45.883123'", "'2026-06-08 11:01:45.883124'", "'infinity'", "'-infinity'",
+                "'0044-03-15 12:00:00 BC'", "'10000-01-01 00:00:00'"));
+        keys.put("TIMESTAMPTZ", List.of("'2026-06-08 11:01:45.883123+02'", "'2026-06-08 11:01:45.883124+02'", "'2026-03-08 02:30:00+00'",
+                "'2026-03-08 07:30:00+00'", "'2026-11-01 05:30:00+00'", "'2026-11-01 06:30:00+00'", "'infinity'", "'-infinity'",
+                "'0044-03-15 12:00:00+00 BC'", "'10000-01-01 00:00:00+00'"));
+        // The driver returns a TIME as a java.sql.Time, which has no microseconds.
+        keys.put("TIME", List.of("'10:00:00.000100'", "'10:00:00.000200'", "'10:00:00.000300'", "'10:00:00.000400'", "'10:00:00.000500'",
+                "'00:00:00'", "'23:59:59.999999'", "'24:00:00'"));
+        keys.put("TIMETZ", List.of("'11:01:45.883123+02'", "'11:01:45.883124+02'", "'09:01:45.883123+00'", "'23:59:59-08'", "'12:00:00+05:30'",
+                "'24:00:00+00'", "'00:00:00+00'", "'24:00:00-15:59'"));
+        keys.put("BYTES", List.of("b'\\x00'", "b'\\x01\\x02'", "b'abc'", "b'\\xff'", "b''"));
+        // The region of a REGIONAL BY ROW table is of such a type.
+        keys.put("mood", List.of("'sad'", "'ok'", "'happy'", "'calm'", "'tired'"));
+
+        Map<String, Integer> rows = new LinkedHashMap<>();
+        int number = 0;
+        for (Map.Entry<String, List<String>> type : keys.entrySet()) {
+            String table = "k_" + (number++);
+            sql("CREATE TABLE " + table + " (k " + type.getKey() + " PRIMARY KEY, id INT8 NOT NULL)");
+            for (int id = 0; id < type.getValue().size(); id++) {
+                sql("INSERT INTO " + table + " VALUES (" + type.getValue().get(id) + ", " + id + ")");
+            }
+            rows.put(table, type.getValue().size());
+        }
+        // Two columns, the first of an enumerated type, as in a REGIONAL BY ROW table.
+        sql("CREATE TABLE k_two (k1 mood, k2 TIMESTAMP, id INT8 NOT NULL, PRIMARY KEY (k1, k2))");
+        sql("INSERT INTO k_two VALUES ('sad', '2026-03-08 02:30:00', 0), ('sad', '2026-06-08 11:01:45.883123', 1), "
+                + "('sad', '2026-06-08 11:01:45.883124', 2), ('ok', '2026-03-08 02:30:00', 3), ('ok', '2026-06-08 11:01:45.883123', 4), "
+                + "('happy', '2026-03-08 02:30:00', 5), ('happy', '2026-06-08 11:01:45.883124', 6)");
+        rows.put("k_two", 7);
+
+        Map<String, String> config = baseConnectorConfig("snapshot-keys-test", database,
+                "public.k_signal," + rows.keySet().stream().map(table -> "public." + table).collect(Collectors.joining(",")));
+        config.put("signal.data.collection", database + ".public.k_signal");
+        // Smaller than a table, so that the last row of a chunk bounds the next one, several times for every table.
+        config.put("incremental.snapshot.chunk.size", "2");
+        startTask(config);
+
+        Map<String, Map<Long, SourceRecord>> events = collect(record -> !isIncrementalSnapshotRead(record), rows, 120);
+        assertThat(rowsOf(events)).as("The initial scan of the changefeed delivers every row").isEqualTo(new TreeMap<>(rows));
+
+        sql("INSERT INTO k_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": ["
+                + rows.keySet().stream().map(table -> "\"" + database + ".public." + table + "\"").collect(Collectors.joining(", "))
+                + "], \"type\": \"incremental\"}')");
+        Map<String, Map<Long, SourceRecord>> snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, rows, 420);
+
+        number = 0;
+        for (String type : keys.keySet()) {
+            String table = "k_" + (number++);
+            assertThat(idsOf(snapshot, table)).as("The rows that the snapshot reads from the table with a key of type %s", type)
+                    .isEqualTo(idsOf(events, table));
+        }
+        assertThat(idsOf(snapshot, "k_two")).as("The rows that the snapshot reads from the table with a key of two columns")
+                .isEqualTo(idsOf(events, "k_two"));
+        // The key of a row of the snapshot is the key of its event: the connector compares the two to
+        // leave out a row that an event has replaced while its chunk was read.
+        for (Map.Entry<String, Map<Long, SourceRecord>> table : events.entrySet()) {
+            for (Map.Entry<Long, SourceRecord> row : table.getValue().entrySet()) {
+                assertThat(snapshot.get(table.getKey()).get(row.getKey()).key()).as("key of row %s of %s", row.getKey(), table.getKey())
+                        .isEqualTo(row.getValue().key());
+            }
+        }
     }
 
     /**

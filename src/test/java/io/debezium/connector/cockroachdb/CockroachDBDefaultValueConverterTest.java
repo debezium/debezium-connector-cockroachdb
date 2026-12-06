@@ -204,4 +204,26 @@ public class CockroachDBDefaultValueConverterTest {
         ColumnEditor editor = Column.editor().name("c").type(typeName);
         return editor.create();
     }
+
+    // ---------------------------------------------------------------------------------------
+    // Defaults at the edges of the temporal types (debezium/dbz#3253). CockroachDB
+    // reports the default as the SQL literal: infinity as "infinity" for every type, and a year
+    // before the common era with the suffix BC.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void shouldParseInfiniteDefaults() {
+        assertThat(converter.parseDefaultValue(column("DATE"), "'infinity':::DATE")).contains(2146033979);
+        assertThat(converter.parseDefaultValue(column("DATE"), "'-infinity':::DATE")).contains(-2147472691);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'infinity':::TIMESTAMP")).contains(Long.MAX_VALUE);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMP"), "'-infinity':::TIMESTAMP")).contains(Long.MIN_VALUE);
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'infinity':::TIMESTAMPTZ")).contains("infinity");
+        assertThat(converter.parseDefaultValue(column("TIMESTAMPTZ"), "'-infinity':::TIMESTAMPTZ")).contains("-infinity");
+    }
+
+    @Test
+    public void shouldParseTheEndOfTheDayAsADefault() {
+        assertThat(converter.parseDefaultValue(column("TIME"), "'24:00:00':::TIME")).contains(86_400_000_000L);
+        assertThat(converter.parseDefaultValue(column("TIMETZ"), "'24:00:00+00':::TIMETZ")).contains("24:00:00Z");
+    }
 }
