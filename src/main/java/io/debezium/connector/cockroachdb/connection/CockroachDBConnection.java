@@ -212,6 +212,79 @@ public class CockroachDBConnection extends JdbcConnection {
     }
 
     /**
+     * Runs a query of an incremental snapshot, and runs it again when it fails with an error that passes: the
+     * connection is lost, the node shuts down, or CockroachDB asks the client to run the transaction again
+     * (see {@link #isTransientError}). The incremental snapshot gives up a table whose query fails, so without
+     * another attempt one such error would end the snapshot of the table. The query runs again up to
+     * {@code connection.max.retries} times, after {@code connection.retry.delay.ms} multiplied by the number
+     * of the attempt. Before it runs again there is a connection: one that cannot be opened has had the
+     * attempts of {@link #createConnectionFactory}, and its failure ends the query.
+     */
+    public <T> T withRetries(SnapshotQuery<T> query) throws SQLException {
+        final int retries = connectorConfig.getConnectionMaxRetries();
+        for (int attempt = 1;; attempt++) {
+            try {
+                return query.run();
+            }
+            catch (SQLException e) {
+                if (!isTransientError(e) || attempt > retries) {
+                    throw e;
+                }
+                final long delay = connectorConfig.getConnectionRetryDelayMs() * attempt;
+                LOGGER.warn("A query of the incremental snapshot failed (attempt {} of {}) with an error that can pass: {}. "
+                        + "Running it again in {} ms.", attempt, retries + 1, e.getMessage(), delay);
+                try {
+                    Thread.sleep(delay);
+                }
+                catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                connection();
+            }
+        }
+    }
+
+    /** A query of an incremental snapshot, which can run again. */
+    @FunctionalInterface
+    public interface SnapshotQuery<T> {
+        T run() throws SQLException;
+    }
+
+    /**
+     * Runs a query, which for the connection of an incremental snapshot is the one for the last key of a
+     * table. That connection runs it again after an error that passes, see {@link #withRetries}.
+     */
+    @Override
+    public <T> T queryAndMap(String query, StatementFactory statementFactory, ResultSetMapper<T> mapper) throws SQLException {
+        if (!chunkQueries) {
+            return super.queryAndMap(query, statementFactory, mapper);
+        }
+        return withRetries(() -> super.queryAndMap(query, statementFactory, mapper));
+    }
+
+    /**
+     * Runs a statement that this object keeps prepared, such as the one that writes a window signal of an
+     * incremental snapshot. A statement that is prepared already is used without a look at the connection,
+     * so this method looks first: {@link #connection(boolean)} releases the statements of a connection that
+     * the driver has closed.
+     */
+    @Override
+    public JdbcConnection prepareUpdate(String stmt, StatementPreparer preparer) throws SQLException {
+        connection();
+        return super.prepareUpdate(stmt, preparer);
+    }
+
+    /**
+     * Runs a query that this object keeps prepared, on a connection that is open. See {@link #prepareUpdate}.
+     */
+    @Override
+    public <T> T prepareQueryAndMap(String preparedQueryString, StatementPreparer preparer, ResultSetMapper<T> mapper) throws SQLException {
+        connection();
+        return super.prepareQueryAndMap(preparedQueryString, preparer, mapper);
+    }
+
+    /**
      * Puts a row of a chunk query together. Such a query returns a column in the form of a changefeed event,
      * which is the JSON type, and the columns that bound the chunks a second time as text (see
      * {@link CockroachDBChunkQueryBuilder}). The values of the row are the ones that the connector reads from

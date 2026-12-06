@@ -255,6 +255,66 @@ public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
     }
 
     /**
+     * CockroachDB closes the connections of a node that drains, and a load balancer closes the ones that it
+     * finds idle (debezium/dbz#3254). The snapshot has to go on with the query that was running,
+     * on a new connection that has the session of a chunk query.
+     */
+    @Test
+    public void shouldReadEveryRowWhenTheConnectionIsLostDuringAQuery() throws Exception {
+        String database = "snapshot_connection_testdb";
+        connection = openDatabase(database);
+        sql("CREATE TABLE c_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        Map<String, Integer> rows = new TreeMap<>();
+        for (String table : new String[]{ "c_first", "c_second", "c_third" }) {
+            sql("CREATE TABLE " + table + " (id INT8 PRIMARY KEY, c_tstz TIMESTAMPTZ, c_interval INTERVAL)");
+            sql("INSERT INTO " + table + " VALUES (1, '2026-06-08 09:01:45+00', '1 mon'), (2, '2026-06-08 09:01:46+00', '2 mons'), "
+                    + "(3, '2026-06-08 09:01:47+00', '3 mons')");
+            rows.put(table, 3);
+        }
+
+        Map<String, String> config = baseConnectorConfig("snapshot-connection-test", database,
+                "public.c_signal,public.c_first,public.c_second,public.c_third");
+        config.put("signal.data.collection", database + ".public.c_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        config.put("connection.retry.delay.ms", "100");
+        // Every session of the connector starts with these settings, also the one that replaces a lost one.
+        config.put("database.initial.statements", "SET TIME ZONE 'Asia/Kolkata'; SET intervalstyle = 'iso_8601'");
+        startTask(config);
+
+        Map<String, Map<Long, SourceRecord>> events = collect(record -> !isIncrementalSnapshotRead(record), rows, 90);
+        assertThat(rowsOf(events)).as("The initial scan of the changefeed delivers every row").isEqualTo(rows);
+
+        // The condition makes a query on the first table take a second for every row, so that the session
+        // can be closed while the query runs.
+        sql("INSERT INTO c_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": [\"" + database + ".public.c_first\", \""
+                + database + ".public.c_second\", \"" + database + ".public.c_third\"], \"type\": \"incremental\", "
+                + "\"additional-conditions\": [{\"data-collection\": \"" + database + ".public.c_first\", \"filter\": \"pg_sleep(1.0)\"}]}')");
+        boolean lostWhileTheLastKeyWasRead = closeTheSessionThatRuns("LIKE '%DESC LIMIT 1%'");
+        // A chunk has two rows. The query that counts the rows of the table has no limit.
+        boolean lostWhileAChunkWasRead = closeTheSessionThatRuns("LIKE '%LIMIT 2%'");
+
+        Map<String, Map<Long, SourceRecord>> snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, rows, 120);
+
+        for (String table : rows.keySet()) {
+            assertThat(idsOf(snapshot, table)).as("The rows that the snapshot reads from %s", table).containsExactly(1L, 2L, 3L);
+        }
+        assertThat(lostWhileTheLastKeyWasRead).as("The session was closed while it read the last key of the first table").isTrue();
+        assertThat(lostWhileAChunkWasRead).as("The session was closed while it read a chunk of the first table").isTrue();
+        for (Map.Entry<String, Map<Long, SourceRecord>> table : events.entrySet()) {
+            for (Map.Entry<Long, SourceRecord> row : table.getValue().entrySet()) {
+                Struct ofEvent = ((Struct) row.getValue().value()).getStruct("after");
+                Struct ofRead = ((Struct) snapshot.get(table.getKey()).get(row.getKey()).value()).getStruct("after");
+                for (Field field : ofEvent.schema().fields()) {
+                    assertThat(ofRead.get(field)).as("%s of row %s of %s", field.name(), row.getKey(), table.getKey()).isEqualTo(ofEvent.get(field));
+                }
+            }
+        }
+        Struct first = ((Struct) snapshot.get("c_first").get(1L).value()).getStruct("after");
+        assertThat(first.get("c_tstz")).isEqualTo("2026-06-08T09:01:45Z");
+        assertThat(first.get("c_interval")).isEqualTo("1 mon");
+    }
+
+    /**
      * Waits for a session that runs a query with the condition of the snapshot and with the given text, and
      * closes it. Returns whether there was one within half a minute.
      */

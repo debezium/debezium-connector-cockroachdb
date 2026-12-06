@@ -131,7 +131,7 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
     @Override
     protected Table refreshTableSchema(Table table) throws SQLException {
         LOGGER.debug("Refreshing table '{}' schema for incremental snapshot.", table.id());
-        cockroachDBSchema.refreshTable(cockroachDBConnection, table.id());
+        cockroachDBConnection.withRetries(() -> cockroachDBSchema.refreshTable(cockroachDBConnection, table.id()));
         return cockroachDBSchema.tableFor(table.id());
     }
 }

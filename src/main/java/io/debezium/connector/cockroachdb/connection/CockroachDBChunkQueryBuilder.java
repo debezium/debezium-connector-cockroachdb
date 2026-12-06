@@ -5,6 +5,13 @@
  */
 package io.debezium.connector.cockroachdb.connection;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -60,6 +67,19 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
     public CockroachDBChunkQueryBuilder(RelationalDatabaseConnectorConfig config, CockroachDBConnection connection) {
         super(config, connection);
         this.connection = connection;
+    }
+
+    /**
+     * The statement of a chunk query. The incremental snapshot runs it once and gives up the table when it
+     * fails, so the statement that this method returns runs the query again after an error that passes (see
+     * {@link CockroachDBConnection#withRetries}): with a new statement, which has the bounds of the chunk and
+     * belongs to the connection that is open by then.
+     */
+    @Override
+    public PreparedStatement readTableChunkStatement(IncrementalSnapshotContext<T> context, Table table, String sql) throws SQLException {
+        final ChunkStatement statement = new ChunkStatement(context, table, sql, super.readTableChunkStatement(context, table, sql));
+        return (PreparedStatement) Proxy.newProxyInstance(CockroachDBChunkQueryBuilder.class.getClassLoader(),
+                new Class<?>[]{ PreparedStatement.class }, statement);
     }
 
     @Override
@@ -143,6 +163,51 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
 
     private String ofRows(Column column) {
         return ROWS + "." + quoted(column);
+    }
+
+    /** Does what the statement of a chunk query does, and runs the query again after an error that passes. */
+    private final class ChunkStatement implements InvocationHandler {
+
+        private final IncrementalSnapshotContext<T> context;
+        private final Table table;
+        private final String sql;
+        private PreparedStatement statement;
+        private boolean hasRun;
+
+        private ChunkStatement(IncrementalSnapshotContext<T> context, Table table, String sql, PreparedStatement statement) {
+            this.context = context;
+            this.table = table;
+            this.sql = sql;
+            this.statement = statement;
+        }
+
+        @Override
+        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+            if ("executeQuery".equals(method.getName()) && method.getParameterCount() == 0) {
+                return connection.withRetries(this::run);
+            }
+            try {
+                return method.invoke(statement, args);
+            }
+            catch (InvocationTargetException e) {
+                throw e.getCause();
+            }
+        }
+
+        private ResultSet run() throws SQLException {
+            if (hasRun) {
+                // The statement that failed can belong to a connection that the driver has closed.
+                try {
+                    statement.close();
+                }
+                catch (SQLException e) {
+                    // The next statement replaces it in any case.
+                }
+                statement = CockroachDBChunkQueryBuilder.super.readTableChunkStatement(context, table, sql);
+            }
+            hasRun = true;
+            return statement.executeQuery();
+        }
     }
 
     private String quoted(Column column) {
