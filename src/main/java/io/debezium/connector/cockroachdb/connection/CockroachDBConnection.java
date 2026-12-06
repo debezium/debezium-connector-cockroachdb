@@ -430,9 +430,9 @@ public class CockroachDBConnection extends JdbcConnection {
      * Binds a bound of a chunk. The chunk queries return the bounds as text, and CockroachDB reads a parameter
      * without a type as the type of the column that the query compares it with. A text that is bound as a
      * string is a {@code VARCHAR}, which CockroachDB does not compare with a column of an enumerated type such
-     * as the region of a {@code REGIONAL BY ROW} table, nor with a collated string. A value of another class
-     * is the position that an earlier version of the connector stored for a snapshot that is still running,
-     * and is bound as before.
+     * as the region of a {@code REGIONAL BY ROW} table, nor with a collated string. The offsets keep the
+     * bounds of a running snapshot as text as well, so a snapshot that continues after a restart binds them
+     * the same way. A value of another class is bound as the incremental snapshot of every connector binds it.
      */
     @Override
     public void setQueryColumnValue(PreparedStatement statement, Column column, int pos, Object value) throws SQLException {

@@ -132,7 +132,11 @@ public class CockroachDBOffsetContext extends CommonOffsetContext<SourceInfo> {
         }
         LOGGER.trace("Returning offset: cursor='{}', timestamp={}, snapshotCompleted={}, consumerOffsets={}, changefeedStarts={}",
                 cursor, ts, snapshotCompleted, consumerOffsets, changefeedStarts);
-        return offset;
+        // The state of an incremental snapshot that is running: its tables, the last row that it has emitted
+        // and the last key of the current table. The connector continues the snapshot from them after a
+        // restart. Also in the offsets of a row of the initial scan: the scan is part of the stream, and a
+        // signal that arrives during it starts an incremental snapshot.
+        return incrementalSnapshotContext.store(offset);
     }
 
     @Override

@@ -6,8 +6,10 @@
 package io.debezium.connector.cockroachdb;
 
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -22,6 +24,7 @@ import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.signal.SignalPayload;
+import io.debezium.pipeline.signal.actions.snapshotting.AdditionalCondition;
 import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
 import io.debezium.pipeline.source.snapshot.incremental.DataCollection;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
@@ -82,11 +85,93 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
         this.capturedTables = Set.copyOf(capturedTables);
     }
 
+    /**
+     * Continues the incremental snapshot that the offsets have (see {@link CockroachDBOffsetContext#getOffset()}):
+     * with the chunk after the last row that the snapshot had emitted when the connector stopped, and then
+     * with the tables that it had not started.
+     */
     @Override
+    @SuppressWarnings("unchecked")
+    public void init(CockroachDBPartition partition, OffsetContext offsetContext) {
+        if (offsetContext != null) {
+            continueFrom((IncrementalSnapshotContext<TableId>) offsetContext.getIncrementalSnapshotContext());
+        }
+        super.init(partition, offsetContext);
+    }
+
+    /**
+     * Prepares the snapshot that the offsets had for its first chunk since the connector started.
+     * <p>The offsets of the records that the connector emits from now on keep the last row that the snapshot
+     * had emitted, until it emits the next one. The snapshot has that row as the start of its next chunk
+     * only, and the offsets would have no row: a connector that stops again before the window of that chunk
+     * closes would read the table from its first row.
+     * <p>A stored row that has another number of values than the table has columns that order its chunks
+     * cannot bound a chunk: the record key or the primary key of the table is not the one that it had when
+     * the connector stopped. The snapshot reads such a table from its first row.
+     */
+    private void continueFrom(IncrementalSnapshotContext<TableId> stored) {
+        if (stored == null || !stored.snapshotRunning()) {
+            return;
+        }
+        final TableId tableId = stored.currentDataCollectionId().getId();
+        final Object[] lastRow = stored.chunkEndPosititon();
+        final Object[] lastKey = stored.maximumKey().orElse(null);
+        final int columns = numberOfColumnsThatOrderTheChunks(tableId, stored);
+        if (columns > 0 && (lastRow != null && lastRow.length != columns || lastKey != null && lastKey.length != columns)) {
+            LOGGER.warn("The offsets have an incremental snapshot of table {} with a row that does not fit the {} column(s) that "
+                    + "order the chunks of the table. The record key or the primary key of the table has changed since the "
+                    + "connector stopped. The snapshot reads the table from its first row.", tableId, columns);
+            stored.nextChunkPosition(null);
+            stored.maximumKey(null);
+            return;
+        }
+        if (lastRow != null) {
+            stored.sendEvent(lastRow);
+        }
+        LOGGER.info("The offsets have an incremental snapshot of {} table(s). It continues with table {}, {}.",
+                stored.getDataCollections().size(), tableId, lastRow != null ? "after the last row that it had emitted" : "from its first row");
+    }
+
+    /**
+     * The number of columns that order the chunks of a table, or 0 for a table that the read of a chunk
+     * reports: one that the connector does not know, or one without the surrogate key of its signal.
+     */
+    private int numberOfColumnsThatOrderTheChunks(TableId tableId, IncrementalSnapshotContext<TableId> snapshot) {
+        final Table table = cockroachDBSchema.tableFor(tableId);
+        if (table == null) {
+            return 0;
+        }
+        try {
+            return chunkQueryBuilder.getQueryColumns(snapshot, table).size();
+        }
+        catch (IllegalArgumentException e) {
+            return 0;
+        }
+    }
+
+    /**
+     * Adds the tables of a snapshot signal, except for the tables that the snapshot still has to read for a
+     * signal with the same id, with the same condition and the same surrogate key.
+     * <p>CockroachDB delivers the events since the cursor of the offsets again after a restart, and the signal
+     * that started the snapshot is one of them until a resolved timestamp has passed it. The connector
+     * continues the snapshot from the offsets, so these tables would be read a second time. A signal with the
+     * id of an earlier one that asks for other tables, or for a table with another condition or surrogate key,
+     * adds them as every signal does. That holds for a table that the snapshot has read to its end as well:
+     * the connector cannot tell the signal that arrives again from a new one with its id.
+     */
+    @Override
+    @SuppressWarnings("unchecked")
     public void addDataCollectionNamesToSnapshot(
                                                  SignalPayload<CockroachDBPartition> signalPayload,
                                                  SnapshotConfiguration snapshotConfiguration)
             throws InterruptedException {
+        final Optional<SnapshotConfiguration> toAdd = withoutTablesThatTheSnapshotHas(
+                (IncrementalSnapshotContext<TableId>) signalPayload.offsetContext.getIncrementalSnapshotContext(), signalPayload.id, snapshotConfiguration);
+        if (toAdd.isEmpty()) {
+            LOGGER.info("The incremental snapshot that the signal '{}' started is still running. CockroachDB has delivered the "
+                    + "signal again, and the connector ignores it.", signalPayload.id);
+            return;
+        }
         List<String> uncaptured = findUncapturedDataCollections(
                 capturedTables, snapshotConfiguration.getDataCollections());
         if (!uncaptured.isEmpty()) {
@@ -96,7 +181,97 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
                     + "configured pattern. Restart the connector to rediscover the table and then reissue the "
                     + "snapshot signal; without that restart, subsequent changes will not be captured.", signalPayload.id, uncaptured);
         }
-        super.addDataCollectionNamesToSnapshot(signalPayload, snapshotConfiguration);
+        super.addDataCollectionNamesToSnapshot(signalPayload, toAdd.get());
+    }
+
+    /**
+     * The signal without the tables that the snapshot still has to read for a signal with the same id, with
+     * the same condition and the same surrogate key. It is the signal as it has arrived when the snapshot has
+     * none of its tables, and empty when the snapshot has all of them.
+     */
+    private Optional<SnapshotConfiguration> withoutTablesThatTheSnapshotHas(IncrementalSnapshotContext<TableId> snapshot, String signalId,
+                                                                            SnapshotConfiguration signal) {
+        if (signalId == null || snapshot == null) {
+            return Optional.of(signal);
+        }
+        final Set<String> queued = snapshot.getDataCollections().stream()
+                .filter(table -> signalId.equals(table.getCorrelationId().orElse(null)) && isRequestOf(signal, table))
+                .map(table -> table.getId().identifier())
+                .collect(Collectors.toSet());
+        if (queued.isEmpty()) {
+            return Optional.of(signal);
+        }
+        final List<String> toAdd = new ArrayList<>();
+        final List<String> left = new ArrayList<>();
+        for (String requested : signal.getDataCollections()) {
+            final Pattern pattern;
+            try {
+                pattern = Pattern.compile(requested);
+            }
+            catch (PatternSyntaxException e) {
+                // The base class reports the pattern.
+                return Optional.of(signal);
+            }
+            final List<String> tables = cockroachDBSchema.tableIds().stream()
+                    .map(TableId::identifier)
+                    .filter(table -> pattern.matcher(table).matches())
+                    .collect(Collectors.toList());
+            if (tables.isEmpty()) {
+                // The base class takes a pattern that matches no table for the name of one.
+                if (queued.stream().anyMatch(table -> pattern.matcher(table).matches())) {
+                    left.add(requested);
+                }
+                else {
+                    toAdd.add(requested);
+                }
+            }
+            for (String table : tables) {
+                if (queued.contains(table)) {
+                    left.add(table);
+                }
+                else {
+                    toAdd.add(Pattern.quote(table));
+                }
+            }
+        }
+        if (left.isEmpty()) {
+            return Optional.of(signal);
+        }
+        if (toAdd.isEmpty()) {
+            return Optional.empty();
+        }
+        LOGGER.info("The incremental snapshot still has to read {} for a signal with the id '{}'. Of the signal that has arrived "
+                + "with this id, the connector adds the other tables only.", left, signalId);
+        final SnapshotConfiguration.Builder rest = SnapshotConfiguration.Builder.builder().dataCollections(toAdd).surrogateKey(signal.getSurrogateKey());
+        signal.getAdditionalConditions().forEach(rest::addCondition);
+        return Optional.of(rest.build());
+    }
+
+    /**
+     * Whether the signal asks for a table of the snapshot as the snapshot has it: with the same condition and
+     * the same surrogate key. The offsets keep a condition in the parentheses in which the snapshot uses it,
+     * and every start of the connector adds a pair of them.
+     */
+    private static boolean isRequestOf(SnapshotConfiguration signal, DataCollection<TableId> queued) {
+        final String table = queued.getId().identifier();
+        String condition = "";
+        for (AdditionalCondition candidate : signal.getAdditionalConditions()) {
+            if (candidate.getDataCollection().matcher(table).matches()) {
+                condition = candidate.getFilter() == null ? "" : candidate.getFilter();
+                break;
+            }
+        }
+        final String surrogateKey = signal.getSurrogateKey() == null ? "" : signal.getSurrogateKey();
+        return surrogateKey.equals(queued.getSurrogateKey().orElse("")) && isInParentheses(queued.getAdditionalCondition().orElse(""), condition);
+    }
+
+    /** Whether the text is the condition in one or more pairs of parentheses, or both are empty. */
+    private static boolean isInParentheses(String text, String condition) {
+        if (condition.isEmpty()) {
+            return text.isEmpty();
+        }
+        final int pairs = (text.length() - condition.length()) / 2;
+        return pairs > 0 && text.equals("(".repeat(pairs) + condition + ")".repeat(pairs));
     }
 
     static List<String> findUncapturedDataCollections(Collection<TableId> capturedTables, List<String> requestedPatterns) {
@@ -199,8 +374,8 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
                 + "again whose {} row(s) it has not emitted yet.", dataCollectionId, window.size());
         final Object[] start = startOfHeldChunk;
         window.clear();
-        // This closes the window. It also goes back to the last row that the snapshot has emitted since the
-        // connector started, which is no row after a restart, and that would read the table from its first row.
+        // This closes the window. It also goes back to the last row that the snapshot has emitted, which is
+        // before the start of the chunk when a change has dropped the last rows of the chunk before it.
         context.revertChunk();
         context.nextChunkPosition(start);
         readChunk(partition, offsetContext);
