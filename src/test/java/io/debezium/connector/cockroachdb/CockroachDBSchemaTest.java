@@ -6,14 +6,18 @@
 package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -23,9 +27,11 @@ import java.util.List;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
+import io.debezium.connector.cockroachdb.CockroachDBSchema.DefinitionRead;
 import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
@@ -156,8 +162,116 @@ public class CockroachDBSchemaTest {
         return editor.setPrimaryKeyNames(primaryKey).create();
     }
 
+    // ---------------------------------------------------------------------------------------
+    // The time at which the definition of a table was read (debezium/dbz#3256)
+    // ---------------------------------------------------------------------------------------
+
+    private static final TableId ORDERS = new TableId("testdb", "public", "orders");
     private static final TableId ITEMS = new TableId("testdb", "public", "items");
     private static final String CLUSTER_TIME = "1700000000000000000.0000000000";
+
+    @Test
+    public void refreshingATableRecordsTheClusterTimeFromBeforeTheRead() throws Exception {
+        CockroachDBSchema schema = schema();
+        Connection session = sessionAt(CLUSTER_TIME);
+        CockroachDBConnection connection = connectionWith(session, ORDERS);
+        long before = System.nanoTime();
+
+        Table table = schema.refreshTable(connection, ORDERS);
+
+        assertThat(table.retrieveColumnNames()).containsExactly("id", "v");
+        assertThat(schema.tableFor(ORDERS)).isEqualTo(table);
+        DefinitionRead read = schema.definitionReadOf(ORDERS);
+        assertThat(read.clusterTime()).isEqualByComparingTo(new BigDecimal(CLUSTER_TIME));
+        assertThat(read.nanoTime()).isBetween(before, System.nanoTime());
+        // An event that was written between the two would otherwise count as older than a definition that
+        // does not have its columns.
+        InOrder order = inOrder(session, connection);
+        order.verify(session).createStatement();
+        order.verify(connection).readSchema(any(Tables.class), isNull(), isNull(), any(), isNull(), anyBoolean());
+    }
+
+    @Test
+    public void refreshingATableWithoutAClusterTimeRecordsThatItIsNotKnown() throws Exception {
+        CockroachDBSchema schema = schema();
+        Connection session = mock(Connection.class);
+        Statement statement = mock(Statement.class);
+        when(session.getAutoCommit()).thenReturn(true);
+        when(session.createStatement()).thenReturn(statement);
+        when(statement.executeQuery(anyString())).thenThrow(new SQLException("cluster_logical_timestamp(): unsupported"));
+        CockroachDBConnection connection = connectionWith(session, ORDERS);
+
+        Table table = schema.refreshTable(connection, ORDERS);
+
+        assertThat(schema.tableFor(ORDERS)).isEqualTo(table);
+        assertThat(schema.definitionReadOf(ORDERS).clusterTime()).isNull();
+    }
+
+    @Test
+    public void refreshingATableOverAnotherSessionRecordsNoClusterTime() throws Exception {
+        // The driver has opened a new connection between the two, to a node whose clock can be behind.
+        CockroachDBSchema schema = schema();
+        Connection first = sessionAt(CLUSTER_TIME);
+        Connection second = sessionAt("1700000000000000000.0000000007");
+        CockroachDBConnection connection = connectionWith(first, ORDERS);
+        when(connection.connection()).thenReturn(first, second);
+
+        schema.refreshTable(connection, ORDERS);
+
+        assertThat(schema.tableFor(ORDERS)).isNotNull();
+        assertThat(schema.definitionReadOf(ORDERS).clusterTime()).isNull();
+    }
+
+    @Test
+    public void refreshingATableThatFailsKeepsWhatWasRecorded() throws Exception {
+        CockroachDBSchema schema = schema();
+        schema.refreshTable(connectionWith(sessionAt(CLUSTER_TIME), ORDERS), ORDERS);
+        DefinitionRead recorded = schema.definitionReadOf(ORDERS);
+
+        CockroachDBConnection broken = connectionWith(sessionAt("1700000000000000009.0000000000"), ORDERS);
+        doThrow(new SQLException("An I/O error occurred while sending to the backend.", "08006"))
+                .when(broken).readSchema(any(Tables.class), isNull(), isNull(), any(), isNull(), anyBoolean());
+        assertThatThrownBy(() -> schema.refreshTable(broken, ORDERS)).isInstanceOf(SQLException.class);
+        assertThat(schema.definitionReadOf(ORDERS)).isSameAs(recorded);
+
+        // A table that no longer exists keeps its definition as well.
+        CockroachDBConnection without = connectionWith(sessionAt("1700000000000000009.0000000000"));
+        assertThat(schema.refreshTable(without, ORDERS)).isNull();
+        assertThat(schema.definitionReadOf(ORDERS)).isSameAs(recorded);
+    }
+
+    @Test
+    public void initializingRecordsTheClusterTimeForEveryTable() throws Exception {
+        CockroachDBSchema schema = schema();
+        Connection session = sessionAt(CLUSTER_TIME);
+        CockroachDBConnection connection = connectionWith(session, ORDERS, ITEMS);
+
+        schema.initialize(connection);
+
+        assertThat(schema.getDiscoveredTables()).containsExactlyInAnyOrder(ORDERS, ITEMS);
+        assertThat(schema.definitionReadOf(ORDERS).clusterTime()).isEqualByComparingTo(new BigDecimal(CLUSTER_TIME));
+        assertThat(schema.definitionReadOf(ITEMS)).isEqualTo(schema.definitionReadOf(ORDERS));
+        InOrder order = inOrder(session, connection);
+        order.verify(session).createStatement();
+        order.verify(connection).readSchema(any(Tables.class), isNull(), isNull(), any(), isNull(), anyBoolean());
+    }
+
+    @Test
+    public void aDefinitionThatIsRegisteredWithoutAReadHasNoTime() throws Exception {
+        CockroachDBSchema schema = schema();
+        schema.refreshTable(connectionWith(sessionAt(CLUSTER_TIME), ORDERS), ORDERS);
+
+        // The incremental snapshot registers a table that it has read itself.
+        schema.refresh(schema.tableFor(ORDERS).edit().removeColumn("v").create());
+
+        assertThat(schema.tableFor(ORDERS).retrieveColumnNames()).containsExactly("id");
+        assertThat(schema.definitionReadOf(ORDERS)).isNull();
+    }
+
+    @Test
+    public void aTableThatWasNeverReadHasNoTime() {
+        assertThat(schema().definitionReadOf(ORDERS)).isNull();
+    }
 
     @SuppressWarnings("unchecked")
     private static CockroachDBSchema schema() {

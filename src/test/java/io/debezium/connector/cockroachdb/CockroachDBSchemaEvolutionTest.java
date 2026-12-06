@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Set;
 
@@ -169,6 +170,33 @@ public class CockroachDBSchemaEvolutionTest {
     }
 
     @Test
+    public void shouldNotReadTheTableAgainForAFieldThatTheTableDefinitionDoesNotHave() throws Exception {
+        // CockroachDB v25.4 with virtual_columns = 'null' and an expression index: every event carries the
+        // column of the index as null, and no catalog view that the connector reads lists it.
+        Table table = buildTable("id", "name");
+        JsonNode data = MAPPER.readTree("{\"id\": 1, \"name\": \"Alice\", \"crdb_internal_idx_expr\": null}");
+
+        // The first event: the connector reads the table definition.
+        assertThat(CockroachDBStreamingChangeEventSource.hasSchemaChanged(data, table, Set.of(), Set.of())).isTrue();
+        // The definition has no such column, so the connector remembers the field.
+        assertThat(CockroachDBStreamingChangeEventSource.nullFieldsWithoutColumn(data, table)).containsExactly("crdb_internal_idx_expr");
+        assertThat(CockroachDBStreamingChangeEventSource.hasSchemaChanged(data, table, Set.of(), Set.of("crdb_internal_idx_expr"))).isFalse();
+
+        // A value in the field is a change again.
+        JsonNode value = MAPPER.readTree("{\"id\": 1, \"name\": \"Alice\", \"crdb_internal_idx_expr\": \"alice\"}");
+        assertThat(CockroachDBStreamingChangeEventSource.hasSchemaChanged(value, table, Set.of(), Set.of("crdb_internal_idx_expr"))).isTrue();
+        assertThat(CockroachDBStreamingChangeEventSource.nullFieldsWithoutColumn(value, table)).isEmpty();
+    }
+
+    @Test
+    public void shouldRememberOnlyNullFieldsThatHaveNoColumn() throws Exception {
+        Table table = buildTable("id", "name", "email:nullable");
+        JsonNode data = MAPPER.readTree("{\"id\": 1, \"name\": \"Alice\", \"email\": null, \"extra\": null, \"age\": 30}");
+
+        assertThat(CockroachDBStreamingChangeEventSource.nullFieldsWithoutColumn(data, table)).containsExactly("extra");
+    }
+
+    @Test
     public void shouldStillDetectChangesOfATableWithVirtualColumns() throws Exception {
         Table table = buildTable("id", "name", "email");
         Set<String> virtualColumns = Set.of("crdb_internal_name_shard_16");
@@ -181,5 +209,74 @@ public class CockroachDBSchemaEvolutionTest {
 
         JsonNode same = MAPPER.readTree("{\"id\": 1, \"name\": \"Alice\", \"email\": \"a@b.com\"}");
         assertThat(CockroachDBStreamingChangeEventSource.hasSchemaChanged(same, table, virtualColumns, Set.of())).isFalse();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // An event that is older than the table definition (debezium/dbz#3256)
+    // ---------------------------------------------------------------------------------------
+
+    private static final String READ_AT = "1700000000000000000.0000000000";
+
+    private static boolean isOlderThanDefinition(String payload, String readAt) throws Exception {
+        return CockroachDBStreamingChangeEventSource.isOlderThanDefinition(MAPPER.readTree(payload), readAt == null ? null : new BigDecimal(readAt));
+    }
+
+    @Test
+    public void shouldTakeAnEventForOlderThanTheDefinitionByItsUpdatedTimestamp() throws Exception {
+        assertThat(isOlderThanDefinition("{\"source\": {\"ts_hlc\": \"1699999999999999999.0000000000\"}, \"ts_ns\": 1700000000000000001}", READ_AT)).isTrue();
+        assertThat(isOlderThanDefinition("{\"source\": {\"ts_hlc\": \"" + READ_AT + "\"}, \"ts_ns\": 1700000000000000001}", READ_AT)).isTrue();
+        assertThat(isOlderThanDefinition("{\"source\": {\"ts_hlc\": \"1700000000000000000.0000000001\"}, \"ts_ns\": 1}", READ_AT)).isFalse();
+        // The updated timestamp counts, also when the changefeed processed the event long before.
+        assertThat(isOlderThanDefinition("{\"source\": {\"ts_hlc\": \"1700000000000000001.0000000000\"}, \"ts_ns\": 1600000000000000000}", READ_AT)).isFalse();
+    }
+
+    @Test
+    public void shouldTakeAnEventWithoutUpdatedTimestampForOlderByItsProcessingTime() throws Exception {
+        final long margin = CockroachDBStreamingChangeEventSource.PROCESSING_TIME_MARGIN_NANOS;
+        final long read = 1_700_000_000_000_000_000L;
+
+        assertThat(isOlderThanDefinition("{\"source\": {\"job_id\": \"1\"}, \"ts_ns\": " + (read - margin) + "}", READ_AT)).isTrue();
+        assertThat(isOlderThanDefinition("{\"source\": {\"job_id\": \"1\"}, \"ts_ns\": " + (read - margin + 1) + "}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"source\": {\"job_id\": \"1\"}, \"ts_ns\": " + (read + 1) + "}", READ_AT)).isFalse();
+        // The MVCC timestamp of a row that a backfill emits is older than the columns of the row.
+        assertThat(isOlderThanDefinition("{\"source\": {\"mvcc_timestamp\": \"1600000000000000000.0000000000\"}, \"ts_ns\": " + read + "}", READ_AT)).isFalse();
+    }
+
+    @Test
+    public void shouldNotTakeAnEventForOlderWhenATimeIsMissing() throws Exception {
+        final String old = "{\"source\": {\"ts_hlc\": \"1600000000000000000.0000000000\"}, \"ts_ns\": 1600000000000000000}";
+        assertThat(isOlderThanDefinition(old, null)).isFalse();
+        assertThat(isOlderThanDefinition("{\"source\": {\"job_id\": \"1\"}}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"source\": {\"ts_hlc\": \"2023-11-14 22:13:20\"}, \"ts_ns\": 1600000000000000000}", READ_AT)).isFalse();
+        // A processing time that is no number of nanoseconds since 1970 says nothing.
+        assertThat(isOlderThanDefinition("{\"ts_ns\": \"1600000000000000000\"}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"ts_ns\": 1600000000000}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"ts_ns\": 0}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"ts_ns\": -5}", READ_AT)).isFalse();
+        assertThat(isOlderThanDefinition("{\"ts_ns\": 1.6E18}", READ_AT)).isFalse();
+    }
+
+    @Test
+    public void shouldNameEveryDifferenceOfAnEventFromTheDefinition() throws Exception {
+        Table table = buildTable("id", "name", "email:nullable", "z");
+
+        CockroachDBStreamingChangeEventSource.Difference difference = CockroachDBStreamingChangeEventSource.differenceFrom(
+                MAPPER.readTree("{\"id\": 1, \"name\": \"a\", \"x\": \"old\", \"y\": null, \"hidden\": null, \"v\": null}"),
+                table, Set.of("v"), Set.of("hidden"));
+
+        assertThat(difference.fields()).containsExactly("x", "y");
+        assertThat(difference.columns()).containsExactly("z");
+        assertThat(difference.toString()).isEqualTo("new field 'x' in event");
+    }
+
+    @Test
+    public void shouldNameNoDifferenceOfAnEventThatFitsTheDefinition() throws Exception {
+        Table table = buildTable("id", "name", "email:nullable");
+
+        assertThat(CockroachDBStreamingChangeEventSource.differenceFrom(
+                MAPPER.readTree("{\"id\": 1, \"name\": \"a\", \"v\": null}"), table, Set.of("v"), Set.of())).isNull();
+        assertThat(CockroachDBStreamingChangeEventSource.differenceFrom(
+                MAPPER.readTree("{\"id\": 1}"), table, Set.of(), Set.of()).toString())
+                .isEqualTo("registered non-nullable column 'name' absent from event");
     }
 }
