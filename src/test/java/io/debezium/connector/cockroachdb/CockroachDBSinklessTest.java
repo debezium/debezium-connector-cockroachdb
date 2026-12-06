@@ -182,6 +182,48 @@ public class CockroachDBSinklessTest {
         verify(statement, never()).executeQuery(anyString());
     }
 
+    // An incremental snapshot and a sinkless changefeed that does not start at a cursor of the offsets
+    // (debezium/dbz#3262): the changefeed does not deliver the signals of a chunk that the snapshot has read
+    // before it started.
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void shouldTellTheIncrementalSnapshotAboutAChangefeedWithoutACursor() throws Exception {
+        EventDispatcher<CockroachDBPartition, TableId> dispatcher = mock(EventDispatcher.class);
+        CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        CockroachDBStreamingChangeEventSource source = createSource(sinklessConfig().build(), dispatcher);
+        Statement statement = mock(Statement.class);
+        when(statement.executeQuery(anyString())).thenReturn(mock(ResultSet.class));
+        Connection connection = connectionToAClusterAt("1795243641446371339.0000000000", mock(Statement.class));
+        List<TableId> tables = List.of(new TableId("testdb", "public", "orders"));
+
+        // A changefeed that starts at the stored cursor delivers the signals that were written since.
+        source.executeSinklessChangefeed(statement, connection, tables, "1795243641446371339.0000000000", true);
+        verify(snapshot, never()).changefeedStartedWithoutCursor();
+
+        // A changefeed with an initial scan does not deliver what was written before it started.
+        source.executeSinklessChangefeed(statement, connection, tables, null, false);
+        verify(snapshot).changefeedStartedWithoutCursor();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void shouldTellTheIncrementalSnapshotAboutTheScanThatFollowsAnExpiredCursor() throws Exception {
+        EventDispatcher<CockroachDBPartition, TableId> dispatcher = mock(EventDispatcher.class);
+        CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        CockroachDBStreamingChangeEventSource source = createSource(sinklessConfig().with("snapshot.mode", "when_needed").build(), dispatcher);
+        Statement statement = mock(Statement.class);
+        SQLException staleCursor = new SQLException("batch timestamp 1 must be after replica GC threshold 2", "XXUUU");
+        when(statement.executeQuery(anyString())).thenThrow(staleCursor).thenReturn(mock(ResultSet.class));
+        Connection connection = connectionToAClusterAt("1795243641446371339.0000000000", mock(Statement.class));
+
+        source.executeSinklessChangefeed(statement, connection, List.of(new TableId("testdb", "public", "orders")), "1.0000000000", true);
+
+        verify(snapshot).changefeedStartedWithoutCursor();
+    }
+
     private static Connection connectionToAClusterAt(String clusterTimestamp, Statement timestampStatement) throws SQLException {
         Connection connection = mock(Connection.class);
         ResultSet timestamp = mock(ResultSet.class);
