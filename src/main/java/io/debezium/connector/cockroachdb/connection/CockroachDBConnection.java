@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -35,6 +36,7 @@ import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
 import io.debezium.relational.Column;
+import io.debezium.relational.ColumnEditor;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -208,6 +210,40 @@ public class CockroachDBConnection extends JdbcConnection {
     @Override
     public Optional<Boolean> nullsSortLast() {
         return Optional.of(false);
+    }
+
+    /**
+     * The PostgreSQL JDBC driver reports an {@code INT2}, {@code INT4} or {@code INT8} column whose default takes
+     * its value from a sequence under the name {@code smallserial}, {@code serial} or {@code bigserial}: a column
+     * with {@code DEFAULT nextval(...)}, an identity column, and a {@code SERIAL} column that was created under
+     * {@code serial_normalization = 'sql_sequence'}. The column gets the name that the driver reports for a column
+     * of its integer type without such a default, so that it has the schema and the values of that type.
+     */
+    @Override
+    protected ColumnEditor overrideColumn(ColumnEditor column) {
+        final String integerType = integerTypeOfSequenceColumn(column.typeName(), column.jdbcType());
+        return integerType == null ? column : column.type(integerType);
+    }
+
+    /**
+     * The name of the integer type of a column that the driver reports under the name of a serial type, or
+     * null for any other column. The JDBC type tells such a column from one of a user-defined type that has
+     * the same name.
+     */
+    private static String integerTypeOfSequenceColumn(String typeName, int jdbcType) {
+        if (typeName == null) {
+            return null;
+        }
+        switch (typeName.toLowerCase(Locale.ROOT)) {
+            case "smallserial":
+                return jdbcType == Types.SMALLINT ? "int2" : null;
+            case "serial":
+                return jdbcType == Types.INTEGER ? "int4" : null;
+            case "bigserial":
+                return jdbcType == Types.BIGINT ? "int8" : null;
+            default:
+                return null;
+        }
     }
 
     /**
