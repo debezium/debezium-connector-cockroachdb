@@ -15,6 +15,9 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
@@ -24,6 +27,7 @@ import java.sql.SQLException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.Test;
@@ -271,6 +275,94 @@ public class CockroachDBSchemaTest {
     @Test
     public void aTableThatWasNeverReadHasNoTime() {
         assertThat(schema().definitionReadOf(ORDERS)).isNull();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The catalog reads for virtual computed columns (debezium/dbz#3246). A read for one table
+    // takes as long as a read for all tables of the database, so the read of all table
+    // definitions reads the catalog once.
+    // ---------------------------------------------------------------------------------------
+
+    private static final String SHARD_COLUMN = "crdb_internal_id_shard_8";
+
+    @Test
+    public void initializingReadsTheVirtualColumnsOfAllTablesAtOnce() throws Exception {
+        CockroachDBSchema schema = schema();
+        CockroachDBConnection connection = connectionWithHashShardedKeys(sessionAt(CLUSTER_TIME), ORDERS, ITEMS);
+        when(connection.readVirtualColumns()).thenReturn(Map.of(
+                new TableId(null, "public", "orders"), Set.of(SHARD_COLUMN),
+                new TableId(null, "public", "items"), Set.of(SHARD_COLUMN),
+                new TableId(null, "public", "not_captured"), Set.of("w")));
+        when(connection.readShardColumnsOfPrimaryKeys()).thenReturn(Map.of(
+                new TableId(null, "public", "orders"), SHARD_COLUMN,
+                new TableId(null, "public", "items"), SHARD_COLUMN));
+
+        schema.initialize(connection);
+
+        for (TableId tableId : List.of(ORDERS, ITEMS)) {
+            assertThat(schema.tableFor(tableId).retrieveColumnNames()).containsExactly("id", "v");
+            assertThat(schema.tableFor(tableId).primaryKeyColumnNames()).containsExactly("id");
+            assertThat(schema.messageKeyColumnsOf(tableId)).containsExactly(SHARD_COLUMN, "id");
+        }
+        verify(connection, times(1)).readVirtualColumns();
+        verify(connection, times(1)).readShardColumnsOfPrimaryKeys();
+        verify(connection, never()).readVirtualColumns(any(TableId.class));
+        verify(connection, never()).readShardColumnOfPrimaryKey(any(TableId.class));
+    }
+
+    @Test
+    public void initializingReadsNoVirtualColumnsWhenNoTableHasAComputedColumn() throws Exception {
+        CockroachDBSchema schema = schema();
+        CockroachDBConnection connection = connectionWith(sessionAt(CLUSTER_TIME), ORDERS, ITEMS);
+
+        schema.initialize(connection);
+
+        verify(connection, never()).readVirtualColumns();
+        verify(connection, never()).readShardColumnsOfPrimaryKeys();
+    }
+
+    @Test
+    public void refreshingATableReadsTheVirtualColumnsOfThatTable() throws Exception {
+        CockroachDBSchema schema = schema();
+        CockroachDBConnection connection = connectionWithHashShardedKeys(sessionAt(CLUSTER_TIME), ORDERS);
+        when(connection.readVirtualColumns(ORDERS)).thenReturn(Set.of(SHARD_COLUMN));
+        when(connection.readShardColumnOfPrimaryKey(ORDERS)).thenReturn(Set.of(SHARD_COLUMN));
+
+        Table table = schema.refreshTable(connection, ORDERS);
+
+        assertThat(table.retrieveColumnNames()).containsExactly("id", "v");
+        assertThat(table.primaryKeyColumnNames()).containsExactly("id");
+        verify(connection, never()).readVirtualColumns();
+        verify(connection, never()).readShardColumnsOfPrimaryKeys();
+    }
+
+    /**
+     * A connection over the given session whose catalog has the given tables, each as CockroachDB describes a
+     * table with a hash-sharded primary key over JDBC: the shard column is a computed column and the first
+     * column of the primary key.
+     */
+    private static CockroachDBConnection connectionWithHashShardedKeys(Connection session, TableId... tableIds) throws SQLException {
+        Column shardColumn = Column.editor().name(SHARD_COLUMN).type("INT8").jdbcType(Types.BIGINT).optional(false).generated(true).position(1).create();
+        CockroachDBConnection connection = mock(CockroachDBConnection.class);
+        when(connection.connection()).thenReturn(session);
+        when(connection.isConnected()).thenReturn(true);
+        doAnswer(call -> {
+            Tables tables = call.getArgument(0);
+            Tables.TableFilter filter = call.getArgument(3);
+            for (TableId tableId : tableIds) {
+                if (filter == null || filter.isIncluded(tableId)) {
+                    tables.overwriteTable(Table.editor()
+                            .tableId(tableId)
+                            .addColumn(shardColumn)
+                            .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).position(2).create())
+                            .addColumn(Column.editor().name("v").type("STRING").jdbcType(Types.VARCHAR).optional(true).position(3).create())
+                            .setPrimaryKeyNames(SHARD_COLUMN, "id")
+                            .create());
+                }
+            }
+            return null;
+        }).when(connection).readSchema(any(Tables.class), isNull(), isNull(), any(), isNull(), anyBoolean());
+        return connection;
     }
 
     @SuppressWarnings("unchecked")
