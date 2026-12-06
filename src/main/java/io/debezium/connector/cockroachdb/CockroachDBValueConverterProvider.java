@@ -6,8 +6,6 @@
 package io.debezium.connector.cockroachdb;
 
 import java.nio.ByteBuffer;
-import java.time.LocalDate;
-import java.time.format.DateTimeParseException;
 import java.util.Base64;
 import java.util.Locale;
 
@@ -305,12 +303,7 @@ public class CockroachDBValueConverterProvider implements ValueConverterProvider
                     if (value instanceof Integer) {
                         return value;
                     }
-                    try {
-                        return (int) LocalDate.parse(value.toString().trim()).toEpochDay();
-                    }
-                    catch (DateTimeParseException e) {
-                        return null;
-                    }
+                    return CockroachDBTemporalConversions.parseDateDays(value.toString());
                 };
 
             // Binary types: accept decoded bytes from the emitter or the raw changefeed hex
