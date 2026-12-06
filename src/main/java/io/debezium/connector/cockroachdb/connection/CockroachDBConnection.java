@@ -167,10 +167,14 @@ public class CockroachDBConnection extends JdbcConnection {
         return new CockroachDBConnection(config, createConnectionFactory(config), true);
     }
 
+    /**
+     * CockroachDB orders {@code NULL} before every value in ascending order, unlike PostgreSQL. The session
+     * setting {@code null_ordered_last} changes that, and the connection for chunk queries sets it to the
+     * default.
+     */
     @Override
     public Optional<Boolean> nullsSortLast() {
-        // CockroachDB (PostgreSQL-compatible): NULLs sort last in ASC order
-        return Optional.of(true);
+        return Optional.of(false);
     }
 
     /**
