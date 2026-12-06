@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.nio.ByteBuffer;
 import java.sql.Types;
+import java.time.LocalDate;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -579,6 +580,44 @@ public class CockroachDBValueConverterProviderTest {
             assertThat(converter.convert(new SnapshotKeyValue(value, "text of the bound"))).as(type).isEqualTo(converter.convert(value));
             assertThat(converter.convert(value)).as(type).isNotNull();
         });
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Values at the edges of the temporal types (debezium/dbz#3253). The converter gets
+    // the value that the record emitter has read from the event, and it reads the text of an
+    // event itself when it gets that.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void temporalValueAtTheEdgeThatTheRecordEmitterHasReadIsKept() {
+        assertThat(converterOf("DATE").convert(2146033979)).isEqualTo(2146033979);
+        assertThat(converterOf("DATE").convert(-2147472691)).isEqualTo(-2147472691);
+        assertThat(converterOf("TIMESTAMP").convert(Long.MAX_VALUE)).isEqualTo(Long.MAX_VALUE);
+        assertThat(converterOf("TIMESTAMP").convert(Long.MIN_VALUE)).isEqualTo(Long.MIN_VALUE);
+        assertThat(converterOf("TIMESTAMPTZ").convert("infinity")).isEqualTo("infinity");
+        assertThat(converterOf("TIMESTAMPTZ").convert("-infinity")).isEqualTo("-infinity");
+        assertThat(converterOf("TIMESTAMPTZ").convert("+10000-01-01T00:00:00Z")).isEqualTo("+10000-01-01T00:00:00Z");
+        assertThat(converterOf("TIMESTAMPTZ").convert("-0043-03-15T12:00:00Z")).isEqualTo("-0043-03-15T12:00:00Z");
+        assertThat(converterOf("TIME").convert(86_400_000_000L)).isEqualTo(86_400_000_000L);
+        assertThat(converterOf("TIMETZ").convert("24:00:00Z")).isEqualTo("24:00:00Z");
+        assertThat(converterOf("TIMETZ").convert("00:00:00-15:59")).isEqualTo("00:00:00-15:59");
+    }
+
+    @Test
+    void temporalTextAtTheEdgeIsConverted() {
+        assertThat(converterOf("DATE").convert("infinity")).isEqualTo(2146033979);
+        assertThat(converterOf("DATE").convert("-infinity")).isEqualTo(-2147472691);
+        assertThat(converterOf("DATE").convert("0044-03-15 BC")).isEqualTo((int) LocalDate.of(-43, 3, 15).toEpochDay());
+        assertThat(converterOf("DATE").convert("10000-01-01")).isEqualTo((int) LocalDate.of(10000, 1, 1).toEpochDay());
+        assertThat(converterOf("TIMESTAMP").convert("294277-01-01T23:59:59.999999")).isEqualTo(Long.MAX_VALUE);
+        assertThat(converterOf("TIMESTAMP").convert("-4714-11-23T00:00:00")).isEqualTo(Long.MIN_VALUE);
+        assertThat(converterOf("TIMESTAMP").convert("10000-01-01T00:00:00")).isEqualTo(253402300800000000L);
+        assertThat(converterOf("TIMESTAMPTZ").convert("294277-01-01T23:59:59.999999Z")).isEqualTo("infinity");
+        assertThat(converterOf("TIMESTAMPTZ").convert("-4714-11-23T00:00:00Z")).isEqualTo("-infinity");
+        assertThat(converterOf("TIMESTAMPTZ").convert("10000-01-01T00:00:00Z")).isEqualTo("+10000-01-01T00:00:00Z");
+        assertThat(converterOf("TIME").convert("24:00:00")).isEqualTo(86_400_000_000L);
+        assertThat(converterOf("TIMETZ").convert("24:00:00+00")).isEqualTo("24:00:00Z");
+        assertThat(converterOf("TIMETZ").convert("24:00:00-15:59")).isEqualTo("00:00:00-15:59");
     }
 
     private ValueConverter converterOf(String typeName) {

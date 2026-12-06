@@ -8,6 +8,7 @@ package io.debezium.connector.cockroachdb;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.sql.Types;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Locale;
 
@@ -464,5 +465,43 @@ public class CockroachDBChangeRecordEmitterTest {
         Object[] values = emitter(people(), Envelope.Operation.CREATE, after, null, null).getNewColumnValues();
 
         assertThat(values).containsExactly(1L, "Ann", null);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Values at the edges of the temporal types (debezium/dbz#3253): the texts of a
+    // changefeed event on CockroachDB v25.4 for infinity, a year before the common era, a year
+    // of more than four digits and the end of the day.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void temporalValuesAtTheEdgesAreReadFromAnEvent() throws Exception {
+        List<Column> columns = List.of(
+                Column.editor().name("d").type("DATE").create(),
+                Column.editor().name("ts").type("TIMESTAMP").create(),
+                Column.editor().name("tstz").type("TIMESTAMPTZ").create(),
+                Column.editor().name("t").type("TIME").create(),
+                Column.editor().name("ttz").type("TIMETZ").create());
+
+        Object[] infinity = edgeValues("{\"d\": \"infinity\", \"ts\": \"294277-01-01T23:59:59.999999\", "
+                + "\"tstz\": \"294277-01-01T23:59:59.999999Z\", \"t\": \"24:00:00\", \"ttz\": \"24:00:00+00\"}", columns);
+        assertThat(infinity).containsExactly(2146033979, Long.MAX_VALUE, "infinity", 86_400_000_000L, "24:00:00Z");
+
+        Object[] negativeInfinity = edgeValues("{\"d\": \"-infinity\", \"ts\": \"-4714-11-23T00:00:00\", "
+                + "\"tstz\": \"-4714-11-23T00:00:00Z\", \"t\": \"00:00:00\", \"ttz\": \"00:00:00-15:59\"}", columns);
+        assertThat(negativeInfinity).containsExactly(-2147472691, Long.MIN_VALUE, "-infinity", 0L, "00:00:00-15:59");
+
+        Object[] beforeCommonEra = edgeValues("{\"d\": \"0044-03-15 BC\", \"ts\": \"-0043-03-15T12:00:00\", "
+                + "\"tstz\": \"-0043-03-15T12:00:00Z\", \"t\": \"23:59:59.999999\", \"ttz\": \"24:00:00-15:59\"}", columns);
+        assertThat(beforeCommonEra).containsExactly((int) LocalDate.of(-43, 3, 15).toEpochDay(), -63517780800000000L, "-0043-03-15T12:00:00Z",
+                86_399_999_999L, "00:00:00-15:59");
+
+        Object[] yearTenThousand = edgeValues("{\"d\": \"10000-01-01\", \"ts\": \"10000-01-01T00:00:00\", "
+                + "\"tstz\": \"10000-01-01T00:00:00Z\", \"t\": \"12:00:00\", \"ttz\": \"12:00:00+05:30\"}", columns);
+        assertThat(yearTenThousand).containsExactly((int) LocalDate.of(10000, 1, 1).toEpochDay(), 253402300800000000L, "+10000-01-01T00:00:00Z",
+                43_200_000_000L, "12:00:00+05:30");
+    }
+
+    private static Object[] edgeValues(String rowImage, List<Column> columns) throws Exception {
+        return CockroachDBChangeRecordEmitter.extractColumnValues(ChangefeedJsonMapper.create().readTree(rowImage), columns);
     }
 }

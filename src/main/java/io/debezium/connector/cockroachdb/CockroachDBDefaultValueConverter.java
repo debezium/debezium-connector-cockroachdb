@@ -6,7 +6,6 @@
 package io.debezium.connector.cockroachdb;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -113,14 +112,16 @@ public class CockroachDBDefaultValueConverter implements DefaultValueConverter {
         register("VARBIT", passthroughString);
         register("BIT VARYING", passthroughString);
 
-        register("DATE", (c, v) -> (int) LocalDate.parse(v).toEpochDay());
+        register("DATE", (c, v) -> CockroachDBTemporalConversions.parseDateDays(v));
 
         // CockroachDB writes temporal defaults as SQL literals with a space separator (for example
-        // '2026-01-01 12:00:00') and an hour-only offset (for example '+00'). Reuse the shared
+        // '2026-01-01 12:00:00'), an hour-only offset (for example '+00') and the suffix BC for a year
+        // before the common era. Reuse the shared
         // conversions so the default value matches the schema type each temporal column maps to:
         // TIMESTAMP -> MicroTimestamp (long), TIMESTAMPTZ -> ZonedTimestamp (string),
         // TIME -> MicroTime (long), TIMETZ -> ZonedTime (string).
-        Mapper microTimestampMapper = (c, v) -> CockroachDBTemporalConversions.parseTimestampMicros(v.replace(' ', 'T'));
+        Mapper microTimestampMapper = (c, v) -> CockroachDBTemporalConversions
+                .parseTimestampMicros(CockroachDBTemporalConversions.sqlLiteralToEventText(v));
         register("TIMESTAMP", microTimestampMapper);
         register("TIMESTAMP WITHOUT TIME ZONE", microTimestampMapper);
 
