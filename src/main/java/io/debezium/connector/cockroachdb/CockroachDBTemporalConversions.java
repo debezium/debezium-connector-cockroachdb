@@ -328,6 +328,22 @@ final class CockroachDBTemporalConversions {
         return timestamp.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
     }
 
+    /**
+     * Normalizes a CockroachDB {@code TIMESTAMPTZ} value like {@link #normalizeZonedTimestamp(String)} and
+     * moves it to UTC, the offset that the value of an event has. CockroachDB writes the default of a
+     * {@code TIMESTAMPTZ} column in the time zone of the session, which for the connector is the time zone
+     * of the JVM, and the default in the schema of a record must not depend on that.
+     */
+    static String normalizeZonedTimestampToUtc(String value) {
+        String normalized = normalizeZonedTimestamp(value);
+        if (normalized == null || POSITIVE_INFINITY.equals(normalized) || NEGATIVE_INFINITY.equals(normalized)) {
+            return normalized;
+        }
+        return OffsetDateTime.parse(normalized, DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                .withOffsetSameInstant(ZoneOffset.UTC)
+                .format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+    }
+
     private static OffsetDateTime parseOffsetDateTime(String v) {
         // Already offset-qualified (Z, +HH:MM, ...): canonicalize via the target formatter.
         try {

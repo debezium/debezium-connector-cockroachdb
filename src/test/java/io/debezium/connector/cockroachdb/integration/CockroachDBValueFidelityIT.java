@@ -16,6 +16,7 @@ import java.time.ZoneOffset;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TimeZone;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -158,6 +159,41 @@ public class CockroachDBValueFidelityIT extends AbstractCockroachDBPipelineIT {
         assertThat(amounts.get(2L)).isEqualTo(digits);
         assertThat(amounts.get(3L)).isEqualTo(fraction);
         assertSerializesWithSchemas(records.get(1));
+    }
+
+    /**
+     * CockroachDB writes the default of a TIMESTAMPTZ column in the time zone of the session, and the session
+     * of the connector has the time zone of the JVM (debezium/dbz#3252). The schema of the record
+     * has the default in UTC, like the values of the events, whatever that time zone is.
+     */
+    @Test
+    public void shouldWriteTheDefaultOfATimestamptzColumnInUtc() throws Exception {
+        TimeZone timeZoneOfTheJvm = TimeZone.getDefault();
+        // A time zone that is not UTC at any time, and whose offset had seconds in the year 1800.
+        TimeZone.setDefault(TimeZone.getTimeZone("Asia/Kolkata"));
+        try {
+            connection = openDatabase("tstz_default_testdb");
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("CREATE TABLE IF NOT EXISTS events (id INT8 PRIMARY KEY, "
+                        + "created TIMESTAMPTZ DEFAULT '2026-07-01 10:00:00.123456+00', founded TIMESTAMPTZ DEFAULT '1800-01-01 12:00:00+00')");
+                stmt.execute("UPSERT INTO events (id) VALUES (1)");
+            }
+
+            startTask(baseConnectorConfig("tstz-default-test", "tstz_default_testdb", "public.events"));
+
+            List<SourceRecord> records = pollForRecords(1, 45);
+            assertThat(records).as("Should receive the seed row").hasSize(1);
+            Struct after = ((Struct) records.get(0).value()).getStruct("after");
+            assertThat(after.schema().field("created").schema().defaultValue()).isEqualTo("2026-07-01T10:00:00.123456Z");
+            assertThat(after.schema().field("founded").schema().defaultValue()).isEqualTo("1800-01-01T12:00:00Z");
+            // The row has the defaults as its values, and an event has a TIMESTAMPTZ in UTC.
+            assertThat(after.getString("created")).isEqualTo("2026-07-01T10:00:00.123456Z");
+            assertThat(after.getString("founded")).isEqualTo("1800-01-01T12:00:00Z");
+            assertSerializesWithSchemas(records.get(0));
+        }
+        finally {
+            TimeZone.setDefault(timeZoneOfTheJvm);
+        }
     }
 
     /**
