@@ -85,7 +85,11 @@ class CockroachDBChangefeedJobCheckTest {
 
         /** With {@code oneJob}, job 1101 covers both tables, and there is no job 1102. */
         ScriptedSource(String snapshotMode, long[] now, boolean oneJob) throws Exception {
-            super(config(snapshotMode), dispatcher(), null, () -> now[0], null);
+            this(snapshotMode, now, oneJob, dispatcher());
+        }
+
+        ScriptedSource(String snapshotMode, long[] now, boolean oneJob, EventDispatcher<CockroachDBPartition, TableId> dispatcher) throws Exception {
+            super(config(snapshotMode), dispatcher, null, () -> now[0], null);
             this.now = now;
             final Statement statement = mock(Statement.class);
             when(jdbc.createStatement()).thenReturn(statement);
@@ -321,6 +325,24 @@ class CockroachDBChangefeedJobCheckTest {
 
         verify(source.offsets).setChangefeedStart("repro.reprodb.public.orders", CLUSTER_TIMESTAMP, true);
         verify(source.offsets, never()).setChangefeedStart(eq("repro.reprodb.public.acct"), anyString(), anyBoolean());
+    }
+
+    @Test
+    void tellsTheIncrementalSnapshotAboutTheScanThatReplacesAFailedChangefeed() throws Exception {
+        // The failed changefeed has delivered nothing since its cursor, and the scan of its replacement starts at
+        // the current time. The signals of a chunk that an incremental snapshot has read in between are rows of
+        // that scan, so the snapshot has to read the chunk again (debezium/dbz#3262).
+        final EventDispatcher<CockroachDBPartition, TableId> dispatcher = dispatcher();
+        final CockroachDBSignalBasedIncrementalSnapshotChangeEventSource snapshot = mock(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        final ScriptedSource source = new ScriptedSource("when_needed", new long[]{ 1_000_000 }, true, dispatcher)
+                .answerForOneJob("1101", "failed", TOO_OLD);
+        // The changefeed that the connector found at its start delivers the signals.
+        verify(snapshot, never()).changefeedStartedWithoutCursor();
+
+        source.checkAfter(60_000);
+
+        verify(snapshot).changefeedStartedWithoutCursor();
     }
 
     @Test
