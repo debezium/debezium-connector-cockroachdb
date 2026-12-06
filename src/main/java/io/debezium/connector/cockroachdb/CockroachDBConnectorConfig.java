@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
@@ -664,7 +665,6 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
 
         SnapshotMode(String value) {
             this.value = value;
-
         }
 
         @Override
@@ -1070,7 +1070,7 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
         if (value == null) {
             return 0;
         }
-        String lower = value.toLowerCase();
+        String lower = value.toLowerCase(Locale.ROOT);
         if (lower.contains("topic_name=") || lower.contains("topic_prefix=")) {
             problems.accept(field, value, "Do not set 'topic_name' or 'topic_prefix' in the sink URI. The connector "
                     + "manages intermediate topic naming; use the 'cockroachdb.changefeed.sink.topic.prefix' property "
@@ -1120,8 +1120,8 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
 
         @Override
         public boolean isIncluded(TableId t) {
-            return t.schema() != null && !SYSTEM_SCHEMAS.contains(t.schema().toLowerCase()) &&
-                    t.table() != null && !SYSTEM_TABLES.contains(t.table().toLowerCase()) &&
+            return t.schema() != null && !SYSTEM_SCHEMAS.contains(t.schema().toLowerCase(Locale.ROOT)) &&
+                    t.table() != null && !SYSTEM_TABLES.contains(t.table().toLowerCase(Locale.ROOT)) &&
                     !t.schema().startsWith(TEMP_TABLE_SCHEMA_PREFIX);
         }
     }

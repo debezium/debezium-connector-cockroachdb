@@ -8,6 +8,7 @@ package io.debezium.connector.cockroachdb;
 import java.time.LocalDate;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Locale;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -170,7 +171,7 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
             return node.asText();
         }
 
-        switch (typeName.toUpperCase()) {
+        switch (typeName.toUpperCase(Locale.ROOT)) {
             case "BOOL":
             case "BOOLEAN":
                 return node.asBoolean();
