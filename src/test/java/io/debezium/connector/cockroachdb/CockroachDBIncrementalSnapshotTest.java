@@ -279,12 +279,13 @@ public class CockroachDBIncrementalSnapshotTest {
             String name = connection.quotedTableIdString(table.id());
 
             assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
-                    .isEqualTo("SELECT to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"rowid\") AS \"rowid\", chunk.\"text\"::STRING AS \"text\" "
-                            + "FROM (SELECT \"id\", \"rowid\", \"text\" FROM " + name + " ORDER BY \"text\" LIMIT 1024) AS chunk "
-                            + "ORDER BY chunk.\"text\"");
+                    .isEqualTo("SELECT to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"rowid\") AS \"rowid\", "
+                            + "chunk.\"text\"::STRING AS \"text\", chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"id\", \"rowid\", \"text\" FROM " + name + " ORDER BY \"text\", \"rowid\" LIMIT 1024) AS chunk "
+                            + "ORDER BY chunk.\"text\", chunk.\"rowid\"");
             assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
-                    .isEqualTo("SELECT chunk.\"text\"::STRING AS \"text\" "
-                            + "FROM (SELECT \"text\" FROM " + name + " ORDER BY \"text\" DESC LIMIT 1) AS chunk");
+                    .isEqualTo("SELECT chunk.\"text\"::STRING AS \"text\", chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"text\", \"rowid\" FROM " + name + " ORDER BY \"text\" DESC, \"rowid\" DESC LIMIT 1) AS chunk");
         }
     }
 
@@ -328,11 +329,11 @@ public class CockroachDBIncrementalSnapshotTest {
         try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
             ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
             IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
-            context.nextChunkPosition(new Object[]{ null });
-            context.maximumKey(new Object[]{ "z" });
+            context.nextChunkPosition(new Object[]{ null, "7" });
+            context.maximumKey(new Object[]{ "z", "9" });
 
             assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
-                    .contains(" WHERE (\"text\" IS NOT NULL) AND NOT ")
+                    .contains(" WHERE ((\"text\" IS NOT NULL) OR (\"text\" IS NULL AND \"rowid\" > ?)) AND NOT ")
                     .doesNotContain("1 = 0");
         }
     }
@@ -343,12 +344,77 @@ public class CockroachDBIncrementalSnapshotTest {
         try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
             ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
             IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
-            context.nextChunkPosition(new Object[]{ "m" });
-            context.maximumKey(new Object[]{ "z" });
+            context.nextChunkPosition(new Object[]{ "m", "7" });
+            context.maximumKey(new Object[]{ "z", "9" });
 
             assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
-                    .contains(" WHERE ((\"text\" > ? AND \"text\" IS NOT NULL)) AND NOT ")
+                    .contains(" WHERE (((\"text\" > ? AND \"text\" IS NOT NULL)) OR (\"text\" = ? AND \"rowid\" > ?)) AND NOT ")
                     .doesNotContain("\"text\" > ? OR \"text\" IS NULL");
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Rows that share a value of the columns that order the chunks (debezium/dbz#3261): a
+    // surrogate key or a custom message key that is not unique, or that is NULL in several rows.
+    // The columns of the primary key order such rows, so that a chunk always starts after the
+    // last row of the chunk before it.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void chunksOfASurrogateKeyAreOrderedByThePrimaryKeyAsWell() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("text");
+            Table table = tableWithoutDeclaredPrimaryKey();
+            String name = connection.quotedTableIdString(table.id());
+
+            assertThat(queries.getQueryColumns(context, table)).extracting(Column::name).containsExactly("text", "rowid");
+            assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT to_json(chunk.\"id\") AS \"id\", to_json(chunk.\"text\") AS \"text\", to_json(chunk.\"rowid\") AS \"rowid\", "
+                            + "chunk.\"text\"::STRING AS \"text\", chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"id\", \"text\", \"rowid\" FROM " + name + " ORDER BY \"text\", \"rowid\" LIMIT 1024) AS chunk "
+                            + "ORDER BY chunk.\"text\", chunk.\"rowid\"");
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, table, Optional.empty()))
+                    .isEqualTo("SELECT chunk.\"text\"::STRING AS \"text\", chunk.\"rowid\"::STRING AS \"rowid\" "
+                            + "FROM (SELECT \"text\", \"rowid\" FROM " + name + " ORDER BY \"text\" DESC, \"rowid\" DESC LIMIT 1) AS chunk");
+        }
+    }
+
+    @Test
+    public void chunksOfACustomMessageKeyAreOrderedByThePrimaryKeyAsWell() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of("message.key.columns", "testdb.public.notes:text"));
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("");
+            Table table = tableWithoutDeclaredPrimaryKey();
+
+            assertThat(queries.getQueryColumns(context, table)).extracting(Column::name).containsExactly("text", "rowid");
+            assertThat(queries.buildChunkQuery(context, table, Optional.empty()))
+                    .contains(" ORDER BY \"text\", \"rowid\" LIMIT 1024) AS chunk ORDER BY chunk.\"text\", chunk.\"rowid\"");
+        }
+    }
+
+    @Test
+    public void chunksOfAKeyWithSomeColumnsOfThePrimaryKeyGetTheOtherOnes() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of("message.key.columns", "testdb.public.accounts:id,v"));
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("");
+
+            assertThat(queries.getQueryColumns(context, regionalByRowTable())).extracting(Column::name).containsExactly("id", "v", "crdb_region");
+        }
+    }
+
+    @Test
+    public void chunksOfThePrimaryKeyAreOrderedByItAlone() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = snapshotWithSurrogateKey("");
+
+            assertThat(queries.getQueryColumns(context, regionalByRowTable())).extracting(Column::name).containsExactly("crdb_region", "id");
+            assertThat(queries.getQueryColumns(context, tableWithoutDeclaredPrimaryKey())).extracting(Column::name).containsExactly("rowid");
         }
     }
 
