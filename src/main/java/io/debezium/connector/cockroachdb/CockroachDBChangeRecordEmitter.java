@@ -14,6 +14,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.data.Envelope;
@@ -102,15 +104,14 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
             }
             JsonNode keyValue = null;
             if (keyNode.isObject() && keyNode.has(column.name())) {
-                // Kafka changefeed key with schema enrichment: an object keyed by column name.
+                // The key of the enriched envelope: an object keyed by column name.
                 keyValue = keyNode.get(column.name());
             }
-            else if (keyNode.isArray()) {
-                // Sinkless and plain JSON changefeed keys: an array in primary key column order.
-                int position = primaryKeyColumns.indexOf(column.name());
-                if (position >= 0 && position < keyNode.size()) {
-                    keyValue = keyNode.get(position);
-                }
+            else if (keyNode.isArray() && keyNode.size() == primaryKeyColumns.size()) {
+                // The key of the wrapped envelope: an array in the order of the primary index. An array of
+                // another length has a column that the record key does not have (see keyByColumnName), and
+                // read by position its values would go to the wrong columns.
+                keyValue = keyNode.get(primaryKeyColumns.indexOf(column.name()));
             }
             if (keyValue != null && !keyValue.isNull()) {
                 values[i] = convertJsonValue(keyValue, column);
@@ -118,6 +119,27 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
             }
         }
         return found ? values : null;
+    }
+
+    /**
+     * Returns a message key that is an array as an object of its columns. The key of the enriched envelope,
+     * which the connector asks for, is an object of the key columns. The key of the wrapped envelope is an
+     * array of their values in the order of the primary index, and that index can have a column that the
+     * table of the connector does not have: the shard column of a hash-sharded primary key.
+     *
+     * @param key the message key
+     * @param keyColumns the names of the columns of the primary index, in its order
+     * @return the key by column name, or the key itself when it is no array of as many values
+     */
+    public static JsonNode keyByColumnName(JsonNode key, List<String> keyColumns) {
+        if (key == null || !key.isArray() || key.size() != keyColumns.size()) {
+            return key;
+        }
+        final ObjectNode named = JsonNodeFactory.instance.objectNode();
+        for (int i = 0; i < keyColumns.size(); i++) {
+            named.set(keyColumns.get(i), key.get(i));
+        }
+        return named;
     }
 
     @Override
@@ -129,7 +151,35 @@ public class CockroachDBChangeRecordEmitter extends RelationalChangeRecordEmitte
     }
 
     private Object[] extractColumnValues(JsonNode dataNode) {
-        return extractColumnValues(dataNode, table.columns());
+        final Object[] values = extractColumnValues(dataNode, table.columns());
+        completeFromMessageKey(values);
+        return values;
+    }
+
+    /**
+     * A row image does not carry a virtual computed column, and the changefeed message key carries every
+     * column of the primary key. A primary key column without a value in the row image gets its value from the
+     * message key, so every event of a row has the same record key.
+     */
+    private void completeFromMessageKey(Object[] values) {
+        if (keyNode == null || !keyNode.isObject()) {
+            return;
+        }
+        for (String name : table.primaryKeyColumnNames()) {
+            Column column = table.columnWithName(name);
+            if (column == null) {
+                continue;
+            }
+            // The values are in the order of the columns, and a position starts at 1.
+            int index = column.position() - 1;
+            if (index >= values.length || values[index] != null) {
+                continue;
+            }
+            JsonNode keyValue = keyNode.get(column.name());
+            if (keyValue != null && !keyValue.isNull()) {
+                values[index] = convertJsonValue(keyValue, column);
+            }
+        }
     }
 
     /**

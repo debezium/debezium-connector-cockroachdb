@@ -16,9 +16,11 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Set;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +37,7 @@ import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
 import io.debezium.relational.Column;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
+import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.relational.Tables.ColumnNameFilter;
 import io.debezium.relational.Tables.TableFilter;
@@ -68,6 +71,33 @@ public class CockroachDBConnection extends JdbcConnection {
     private static final String NAME_LOOKUP_HINT = "This CockroachDB version does not accept the operator OPERATOR(pg_catalog.~~), "
             + "which the PostgreSQL JDBC driver uses to look up tables and columns by name. "
             + "Upgrade CockroachDB to a release that accepts the operator. CockroachDB reports: ";
+
+    /**
+     * The virtual computed columns of a table. The catalog marks a virtual computed column with {@code v} and
+     * a stored one with {@code s}.
+     */
+    private static final String VIRTUAL_COLUMNS_QUERY = "SELECT a.attname FROM pg_catalog.pg_attribute a "
+            + "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+            + "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            + "WHERE n.nspname = ? AND c.relname = ? AND c.relkind = 'r' "
+            + "AND a.attgenerated = 'v' AND a.attnum > 0 AND NOT a.attisdropped";
+
+    /**
+     * The shard column of a hash-sharded primary key. The primary index has the columns that CockroachDB adds
+     * in front of the declared primary key: the columns by which the table is partitioned, such as the region
+     * of a {@code REGIONAL BY ROW} table, and after them the shard column. So the shard column is the last
+     * of the added columns of a primary index that is hash-sharded. The definition of the index says whether
+     * it is. The query reads {@code pg_catalog} and {@code information_schema} only: CockroachDB v26.4
+     * refuses {@code crdb_internal} to a session.
+     */
+    private static final String SHARD_COLUMN_OF_PRIMARY_KEY_QUERY = "SELECT s.column_name FROM information_schema.statistics s "
+            + "JOIN pg_catalog.pg_namespace n ON n.nspname = s.table_schema "
+            + "JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = s.table_name "
+            + "JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary "
+            + "JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid AND ic.relname = s.index_name "
+            + "WHERE s.table_schema = ? AND s.table_name = ? AND s.implicit = 'YES' "
+            + "AND pg_catalog.pg_get_indexdef(i.indexrelid) LIKE '%) USING HASH%' "
+            + "ORDER BY s.seq_in_index DESC LIMIT 1";
 
     /**
      * The settings of the session in which the chunk queries of an incremental snapshot run. A session starts
@@ -488,6 +518,40 @@ public class CockroachDBConnection extends JdbcConnection {
         catch (SQLException e) {
             throw withNameLookupHint(e);
         }
+    }
+
+    /**
+     * Reads the names of the virtual computed columns of a table. CockroachDB computes such a column when it
+     * reads a row and does not store it, and a changefeed does not emit it.
+     */
+    public Set<String> readVirtualColumns(TableId tableId) throws SQLException {
+        return prepareQueryAndMap(VIRTUAL_COLUMNS_QUERY, statement -> {
+            statement.setString(1, tableId.schema());
+            statement.setString(2, tableId.table());
+        }, CockroachDBConnection::names);
+    }
+
+    /**
+     * Reads the name of the shard column of a hash-sharded primary key. CockroachDB computes the column from
+     * the columns of the declared primary key, so that key identifies a row without it. The other columns that
+     * CockroachDB adds to a primary index are no function of the declared primary key: a row of a
+     * {@code REGIONAL BY ROW} table can move to another region.
+     *
+     * @return the name of the shard column, or no name for a primary key that is not hash-sharded
+     */
+    public Set<String> readShardColumnOfPrimaryKey(TableId tableId) throws SQLException {
+        return prepareQueryAndMap(SHARD_COLUMN_OF_PRIMARY_KEY_QUERY, statement -> {
+            statement.setString(1, tableId.schema());
+            statement.setString(2, tableId.table());
+        }, CockroachDBConnection::names);
+    }
+
+    private static Set<String> names(ResultSet rs) throws SQLException {
+        final Set<String> names = new LinkedHashSet<>();
+        while (rs.next()) {
+            names.add(rs.getString(1));
+        }
+        return names;
     }
 
     /**

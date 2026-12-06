@@ -28,6 +28,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -71,6 +72,8 @@ import io.debezium.pipeline.monitor.OffsetActivityMonitor;
 import io.debezium.pipeline.monitor.OffsetActivityMonitorService;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
@@ -195,6 +198,19 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      * the table itself is unknown (42P01), or its schema (3F000), or its database (3D000).
      */
     private static final Set<String> UNDEFINED_TABLE = Set.of("42P01", "3F000", "3D000");
+
+    /** The changefeed option that says what a changefeed sends for a virtual computed column. */
+    private static final String VIRTUAL_COLUMNS = "virtual_columns";
+
+    /**
+     * The value of {@link #VIRTUAL_COLUMNS} with which a changefeed sends such a column as {@code null}.
+     * CockroachDB accepts the value in lower case only.
+     */
+    private static final String VIRTUAL_COLUMNS_NULL = "null";
+
+    private static final String NO_VALUE_FOR_VIRTUAL_KEY_COLUMN = "With this option CockroachDB sets a virtual computed column to "
+            + "null in the row and leaves it out of the message key, so an event has no value for such a column. By default "
+            + "a changefeed leaves the column out of the row, and the message key has its value.";
 
     /** Goes with the advice to add the source block to a changefeed: the statement must not take another block away. */
     private static final String KEEP_ENRICHED_PROPERTIES = "ALTER CHANGEFEED replaces the value of enriched_properties, so name the "
@@ -465,6 +481,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                            boolean hasPriorOffset)
             throws SQLException, InterruptedException {
 
+        checkVirtualKeyColumns(tables);
         scanTimestamps.clear();
         tablesInScan.clear();
         scansAtStart.clear();
@@ -1134,6 +1151,16 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                             + " using topic prefix '" + topicPrefix + "' that was not created with envelope='enriched'. "
                             + "The CockroachDB connector can only consume the enriched envelope. Drop or recreate that "
                             + "changefeed with envelope='enriched' (and full_table_name), or use a different topic prefix.");
+                }
+                // With virtual_columns = 'null' an event has no value for a virtual column of the primary key.
+                final List<String> virtualKeyColumns = changefeedSetsVirtualColumnsToNull(description) ? virtualKeyColumnsOf(table) : List.of();
+                if (!virtualKeyColumns.isEmpty()) {
+                    throw new IllegalStateException("Found running changefeed job " + jobId + " covering table " + table
+                            + " with topic prefix '" + topicPrefix + "' that was created with virtual_columns = 'null'. The primary "
+                            + "key of the table has the virtual computed column(s) " + virtualKeyColumns + ". "
+                            + NO_VALUE_FOR_VIRTUAL_KEY_COLUMN + " To take the option away, run PAUSE JOB " + jobId
+                            + ", wait until SHOW CHANGEFEED JOB " + jobId + " reports the status 'paused', and run ALTER CHANGEFEED "
+                            + jobId + " UNSET virtual_columns and RESUME JOB " + jobId + ".");
                 }
                 // A streaming changefeed never finishes, so an initial_only run attached to it
                 // would never complete its snapshot.
@@ -1925,6 +1952,84 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         return String.join(",", properties);
     }
 
+    /**
+     * Returns {@code true} if a {@code SHOW CHANGEFEED JOBS} description has the option
+     * {@code virtual_columns = 'null'}.
+     */
+    static boolean changefeedSetsVirtualColumnsToNull(String description) {
+        return setsVirtualColumnsToNull(changefeedOptions(description));
+    }
+
+    /**
+     * Returns {@code true} if the changefeeds that the connector creates have the option
+     * {@code virtual_columns = 'null'}, from a {@code cockroachdb.changefeed.option.virtual_columns} property
+     * or from the list of {@code cockroachdb.changefeed.sink.options}.
+     */
+    boolean newChangefeedsSetVirtualColumnsToNull() {
+        // In the order of the statement: CockroachDB uses the last value of an option that is given twice.
+        final List<String> options = new ArrayList<>();
+        if (changefeedSinkOptions != null) {
+            options.addAll(sinkOptionTokens(changefeedSinkOptions));
+        }
+        options.addAll(changefeedOptionProperties);
+        return setsVirtualColumnsToNull(options);
+    }
+
+    private static boolean setsVirtualColumnsToNull(List<String> options) {
+        boolean setsToNull = false;
+        for (String option : options) {
+            if (VIRTUAL_COLUMNS.equals(sinkOptionName(option))) {
+                final String[] nameAndValue = option.split("=", 2);
+                setsToNull = nameAndValue.length == 2 && VIRTUAL_COLUMNS_NULL.equals(optionValue(nameAndValue[1]));
+            }
+        }
+        return setsToNull;
+    }
+
+    /** The value of an option as it is written in SQL: {@code 'value'}, {@code e'value'} or {@code "value"}. */
+    private static String optionValue(String written) {
+        String value = written.trim();
+        if (value.length() > 2 && "eE".indexOf(value.charAt(0)) >= 0 && value.charAt(1) == '\'') {
+            value = value.substring(1);
+        }
+        final boolean quoted = value.length() >= 2
+                && (value.startsWith("'") && value.endsWith("'") || value.startsWith("\"") && value.endsWith("\""));
+        return quoted ? value.substring(1, value.length() - 1) : value;
+    }
+
+    /** The virtual computed columns in the primary key of a table as the connector captures it. */
+    private List<String> virtualKeyColumnsOf(TableId tableId) {
+        final Table table = schema == null ? null : schema.tableFor(tableId);
+        if (table == null) {
+            return List.of();
+        }
+        final Set<String> virtualColumns = schema.virtualColumnsOf(tableId);
+        return table.primaryKeyColumnNames().stream().filter(virtualColumns::contains).collect(Collectors.toList());
+    }
+
+    /**
+     * Refuses the changefeed option {@code virtual_columns = 'null'}, when the configuration sets it for the
+     * changefeeds that the connector creates, for a table whose primary key has a virtual computed column: a
+     * virtual column of the declared primary key, or the computed region of a {@code REGIONAL BY ROW} table.
+     * By default a changefeed leaves a virtual column out of the row, and its message key has the value. With
+     * the option the row has the column as {@code null} and the message key has no such column, so the
+     * records of different rows would have the same key.
+     */
+    void checkVirtualKeyColumns(List<TableId> tables) {
+        if (!newChangefeedsSetVirtualColumnsToNull()) {
+            return;
+        }
+        for (TableId table : tables) {
+            final List<String> columns = virtualKeyColumnsOf(table);
+            if (!columns.isEmpty()) {
+                throw new DebeziumException("The changefeed option virtual_columns = 'null' cannot be used for table " + table
+                        + ", whose primary key has the virtual computed column(s) " + columns + ". " + NO_VALUE_FOR_VIRTUAL_KEY_COLUMN
+                        + " Remove the property " + CockroachDBConnectorConfig.CHANGEFEED_OPTION_PREFIX + VIRTUAL_COLUMNS
+                        + ", or the option in " + CockroachDBConnectorConfig.CHANGEFEED_SINK_OPTIONS.name() + ".");
+            }
+        }
+    }
+
     /** Whether a changefeed began with an initial scan. */
     enum ScanAtStart {
         YES,
@@ -2706,7 +2811,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // a null row image says nothing about the schema, so it must not be read as
             // "every column absent" and trigger a refresh per delete (debezium/dbz#2322).
             JsonNode dataNode = !afterNode.isMissingNode() && !afterNode.isNull() ? afterNode : beforeNode;
-            if (dataNode != null && !dataNode.isMissingNode() && !dataNode.isNull() && hasSchemaChanged(dataNode, tableObj)) {
+            if (dataNode != null && !dataNode.isMissingNode() && !dataNode.isNull()
+                    && hasSchemaChanged(dataNode, tableObj, schema.virtualColumnsOf(table), Set.of())) {
                 tableObj = refreshTableSchema(table);
             }
 
@@ -2714,8 +2820,10 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // including deletes that have no before image.
             JsonNode keyNode = null;
             if (keyJson != null && !keyJson.trim().isEmpty()) {
-                JsonNode parsedKey = objectMapper.readTree(keyJson);
-                keyNode = (parsedKey != null && parsedKey.has("payload")) ? parsedKey.get("payload") : parsedKey;
+                keyNode = columnsOfMessageKey(objectMapper.readTree(keyJson));
+                if (keyNode != null && keyNode.isArray()) {
+                    keyNode = CockroachDBChangeRecordEmitter.keyByColumnName(keyNode, schema.messageKeyColumnsOf(table));
+                }
             }
 
             // Record the event's collection on the offset context so the source block carries
@@ -2915,6 +3023,23 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             }
         }
         return null;
+    }
+
+    /**
+     * Returns the columns of a changefeed message key. With the {@code schema} property of the enriched
+     * envelope the key is {@code {"payload": {<columns>}, "schema": {<the schema of a struct>}}}, and without
+     * it the key is the object of the columns. A key column can itself have the name {@code payload}, so only
+     * a key of the first form is unwrapped.
+     */
+    static JsonNode columnsOfMessageKey(JsonNode key) {
+        if (key == null || !key.isObject()) {
+            return key;
+        }
+        final JsonNode payload = key.get("payload");
+        final JsonNode keySchema = key.get("schema");
+        final boolean withSchema = payload != null && payload.isObject() && keySchema != null && keySchema.isObject()
+                && "struct".equals(keySchema.path("type").asText());
+        return withSchema ? payload : key;
     }
 
     /**
@@ -3211,6 +3336,23 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     static String withoutSplitColumnFamilies(String sinkOptions) {
         final List<String> kept = new ArrayList<>();
         boolean found = false;
+        for (String option : sinkOptionTokens(sinkOptions)) {
+            if (SPLIT_COLUMN_FAMILIES.equals(sinkOptionName(option))) {
+                found = true;
+            }
+            else {
+                kept.add(option);
+            }
+        }
+        return found ? String.join(",", kept) : sinkOptions;
+    }
+
+    /**
+     * Splits a list of changefeed options, as a user writes it in SQL, into its options. Every option keeps
+     * its text. The rules for commas, quotes and escapes are the ones of {@link #withoutSplitColumnFamilies}.
+     */
+    private static List<String> sinkOptionTokens(String sinkOptions) {
+        final List<String> tokens = new ArrayList<>();
         boolean quoted = false;
         boolean escapes = false;
         boolean quotedIdentifier = false;
@@ -3241,17 +3383,11 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                 quotedIdentifier = true;
             }
             else if (current == ',') {
-                final String option = sinkOptions.substring(start, Math.min(i, sinkOptions.length()));
-                if (SPLIT_COLUMN_FAMILIES.equals(sinkOptionName(option))) {
-                    found = true;
-                }
-                else {
-                    kept.add(option);
-                }
+                tokens.add(sinkOptions.substring(start, Math.min(i, sinkOptions.length())));
                 start = i + 1;
             }
         }
-        return found ? String.join(",", kept) : sinkOptions;
+        return tokens;
     }
 
     /** The name of one option of the list in lower case, without its value and without the quotes of a quoted name. */
@@ -3649,30 +3785,86 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      * Compares JSON field names in the event data against the table's column names.
      * Returns {@code true} if a new field is present or a registered column is absent.
      */
-    static boolean hasSchemaChanged(JsonNode dataNode, io.debezium.relational.Table table) {
-        // Check for new columns: event field not in registered schema
-        Iterator<String> fieldNames = dataNode.fieldNames();
-        int eventFieldCount = 0;
+    static boolean hasSchemaChanged(JsonNode dataNode, Table table) {
+        return hasSchemaChanged(dataNode, table, Set.of(), Set.of());
+    }
+
+    /**
+     * Detects whether the incoming event's fields differ from the registered table schema, for a table whose
+     * events have fields that are no columns of the registered table.
+     *
+     * @param virtualColumns the names of the virtual computed columns of the table. A changefeed leaves such a
+     *            column out of an event, or carries it as {@code null} with the changefeed option
+     *            {@code virtual_columns = 'null'}, whether or not the registered table has the column. Neither
+     *            says that the table has changed, and reading the table definition again would not change the
+     *            answer for the next event. A value in such a field does say it: a changefeed sends none for
+     *            a virtual column, so the column is a stored one by now.
+     * @param fieldsWithoutColumn the names of the fields that the events of the table carry as {@code null}
+     *            and that the table definition does not have (see {@link #nullFieldsWithoutColumn})
+     */
+    static boolean hasSchemaChanged(JsonNode dataNode, Table table, Set<String> virtualColumns, Set<String> fieldsWithoutColumn) {
+        final Difference difference = differenceFrom(dataNode, table, virtualColumns, fieldsWithoutColumn);
+        if (difference != null) {
+            LOGGER.info("Schema change detected for table {}: {}", table.id(), difference);
+        }
+        return difference != null;
+    }
+
+    /**
+     * How an event differs from the definition of its table.
+     *
+     * @param fields the fields of the event that the table has no column for
+     * @param columns the columns of the table that are not nullable and that the event has no field for
+     */
+    record Difference(Set<String> fields, Set<String> columns) {
+
+        @Override
+        public String toString() {
+            return fields.isEmpty()
+                    ? "registered non-nullable column '" + columns.iterator().next() + "' absent from event"
+                    : "new field '" + fields.iterator().next() + "' in event";
+        }
+    }
+
+    /**
+     * Compares the fields of a row image with the columns of the registered table.
+     *
+     * @param virtualColumns see {@link #hasSchemaChanged(JsonNode, Table, Set, Set)}
+     * @param fieldsWithoutColumn see {@link #hasSchemaChanged(JsonNode, Table, Set, Set)}
+     * @return the difference, or {@code null} when the event fits the table
+     */
+    static Difference differenceFrom(JsonNode dataNode, Table table, Set<String> virtualColumns, Set<String> fieldsWithoutColumn) {
+        // New columns: an event field that the registered table has no column for
+        Set<String> fields = null;
+        final Iterator<String> fieldNames = dataNode.fieldNames();
         while (fieldNames.hasNext()) {
-            String field = fieldNames.next();
-            eventFieldCount++;
-            if (table.columnWithName(field) == null) {
-                LOGGER.info("Schema change detected for table {}: new field '{}' in event",
-                        table.id(), field);
-                return true;
+            final String field = fieldNames.next();
+            if (table.columnWithName(field) != null) {
+                continue;
+            }
+            final boolean withoutColumn = virtualColumns.contains(field) || fieldsWithoutColumn.contains(field);
+            if (!withoutColumn || !dataNode.get(field).isNull()) {
+                if (fields == null) {
+                    fields = new LinkedHashSet<>();
+                }
+                fields.add(field);
             }
         }
 
-        // Check for dropped non-nullable columns: registered column absent from event
-        for (io.debezium.relational.Column col : table.columns()) {
-            if (!col.isOptional() && !dataNode.has(col.name())) {
-                LOGGER.info("Schema change detected for table {}: registered non-nullable column '{}' absent from event",
-                        table.id(), col.name());
-                return true;
+        // Dropped non-nullable columns: a registered column that the event does not have
+        Set<String> columns = null;
+        for (Column col : table.columns()) {
+            if (!col.isOptional() && !dataNode.has(col.name()) && !virtualColumns.contains(col.name())) {
+                if (columns == null) {
+                    columns = new LinkedHashSet<>();
+                }
+                columns.add(col.name());
             }
         }
-
-        return false;
+        if (fields == null && columns == null) {
+            return null;
+        }
+        return new Difference(fields == null ? Set.of() : fields, columns == null ? Set.of() : columns);
     }
 
     /**
