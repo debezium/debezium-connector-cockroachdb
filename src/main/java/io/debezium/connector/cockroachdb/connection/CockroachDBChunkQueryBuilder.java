@@ -129,6 +129,29 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
         return "SELECT " + values + " FROM (" + rows + ") AS " + ROWS + " ORDER BY " + order;
     }
 
+    /**
+     * The columns that order the chunks of a table: the surrogate key of the snapshot signal or the columns of
+     * the record key, and after them the columns of the primary key that are not among them.
+     * <p>The query of a chunk reads the rows that come after the last row of the chunk before it, by the values
+     * of these columns. A surrogate key or a custom message key can have the same value in several rows, also
+     * {@code NULL} when it has a unique index. Such rows have no order without the primary key, and the chunk
+     * after one that ends among them would read none of the others.
+     */
+    @Override
+    public List<Column> getQueryColumns(IncrementalSnapshotContext<T> context, Table table) {
+        final List<Column> columns = super.getQueryColumns(context, table);
+        if (context == null) {
+            return columns;
+        }
+        final List<Column> others = table.primaryKeyColumns().stream().filter(column -> !columns.contains(column)).collect(Collectors.toList());
+        return others.isEmpty() ? columns : Stream.concat(columns.stream(), others.stream()).collect(Collectors.toList());
+    }
+
+    /** The columns of the record key of a table. */
+    private List<Column> recordKeyColumns(Table table) {
+        return super.getQueryColumns(null, table);
+    }
+
     @Override
     public String buildMaxPrimaryKeyQuery(IncrementalSnapshotContext<T> context, Table table, Optional<String> additionalCondition) {
         final List<Column> bounds = getQueryColumns(context, table);
@@ -141,8 +164,7 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
      */
     @Override
     protected String buildProjection(Table table) {
-        // Without a context the columns that bound the chunks are the ones of the record key.
-        return columnsOfRows != null ? columnsOfRows : namesOf(capturedColumns(table), getQueryColumns(null, table));
+        return columnsOfRows != null ? columnsOfRows : namesOf(capturedColumns(table), recordKeyColumns(table));
     }
 
     /**
@@ -154,7 +176,7 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
             return table.columns();
         }
         final TableId tableId = table.id();
-        final List<Column> recordKey = getQueryColumns(null, table);
+        final List<Column> recordKey = recordKeyColumns(table);
         return table.columns().stream()
                 .filter(column -> recordKey.contains(column)
                         || columnFilter.matches(tableId.catalog(), tableId.schema(), tableId.table(), column.name()))
