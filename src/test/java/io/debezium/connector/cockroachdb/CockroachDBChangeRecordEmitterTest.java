@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import java.sql.Types;
 import java.util.List;
+import java.util.Locale;
 
 import org.junit.jupiter.api.Test;
 
@@ -245,5 +246,35 @@ public class CockroachDBChangeRecordEmitterTest {
         assertThat(oldValues).isNotNull();
         assertThat(oldValues[0]).isInstanceOf(byte[].class);
         assertThat((byte[]) oldValues[0]).containsExactly(0x01, 0xff);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Type names and the default locale (debezium/dbz#3251): the name of a column type
+    // is matched in upper case. In Turkish the upper case of "i" is a dotted capital, so with
+    // the default locale of such a JVM "decimal", "timestamp", "time" or "int8" matched nothing.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void typeNamesAreMatchedIndependentlyOfTheDefaultLocale() throws Exception {
+        Locale original = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            JsonNode node = ChangefeedJsonMapper.create().readTree(
+                    "{\"dec\": 0.000000000000000001, \"ts\": \"2026-06-08T11:01:45.883\", \"n\": 7, \"t\": \"11:01:45.883\"}");
+
+            Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(node, List.of(
+                    column("dec", "decimal", Types.NUMERIC),
+                    column("ts", "timestamp", Types.TIMESTAMP),
+                    column("n", "int8", Types.BIGINT),
+                    column("t", "time", Types.TIME)));
+
+            assertThat(values[0]).isEqualTo("0.000000000000000001");
+            assertThat(values[1]).isInstanceOf(Long.class);
+            assertThat(values[2]).isEqualTo(7L);
+            assertThat(values[3]).isEqualTo(39_705_883_000L);
+        }
+        finally {
+            Locale.setDefault(original);
+        }
     }
 }

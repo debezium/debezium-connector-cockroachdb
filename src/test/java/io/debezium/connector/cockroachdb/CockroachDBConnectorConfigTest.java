@@ -11,6 +11,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 import org.apache.kafka.common.config.ConfigDef;
@@ -19,6 +20,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.config.Configuration;
+import io.debezium.relational.TableId;
+import io.debezium.relational.Tables.TableFilter;
 
 import ch.qos.logback.classic.Logger;
 import ch.qos.logback.classic.LoggerContext;
@@ -661,6 +664,48 @@ public class CockroachDBConnectorConfigTest {
         assertThat(ok).isFalse();
         assertThat(problemMessage.toString()).contains("kafka");
         assertThat(problemMessage.toString()).contains("sinkless");
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Names and the default locale (debezium/dbz#3251): a name is matched in lower case.
+    // In Turkish the lower case of "I" is a dotless letter, so with the default locale of such
+    // a JVM a name with an upper case "I" matched nothing.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void shouldRejectTopicNameInSinkUriIndependentlyOfTheDefaultLocale() {
+        Locale original = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            Configuration config = baseProps()
+                    .with("cockroachdb.changefeed.sink.uri", "kafka://kafka:9092?TOPIC_NAME=my_topic")
+                    .build();
+            StringBuilder problemMessage = new StringBuilder();
+            boolean ok = config.validateAndRecord(
+                    CockroachDBConnectorConfig.ALL_FIELDS,
+                    (String message) -> problemMessage.append(message));
+            assertThat(ok).isFalse();
+            assertThat(problemMessage.toString()).contains("topic_name");
+        }
+        finally {
+            Locale.setDefault(original);
+        }
+    }
+
+    @Test
+    public void shouldLeaveOutSystemTablesIndependentlyOfTheDefaultLocale() {
+        Locale original = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            TableFilter filter = new CockroachDBConnectorConfig(baseProps().build()).getTableFilters().dataCollectionFilter();
+            assertThat(filter.isIncluded(new TableId("defaultdb", "INFORMATION_SCHEMA", "tables"))).isFalse();
+            assertThat(filter.isIncluded(new TableId("defaultdb", "public", "SPATIAL_REF_SYS"))).isFalse();
+            assertThat(filter.isIncluded(new TableId("defaultdb", "information_schema", "tables"))).isFalse();
+            assertThat(filter.isIncluded(new TableId("defaultdb", "public", "INVOICES"))).isTrue();
+        }
+        finally {
+            Locale.setDefault(original);
+        }
     }
 
     private static Configuration.Builder baseProps() {
