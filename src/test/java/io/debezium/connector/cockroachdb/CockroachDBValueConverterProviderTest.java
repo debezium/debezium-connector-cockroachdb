@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.ByteBuffer;
 import java.sql.Types;
 import java.util.Collections;
 import java.util.HashMap;
@@ -22,6 +23,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.CommonConnectorConfig;
+import io.debezium.config.CommonConnectorConfig.BinaryHandlingMode;
 import io.debezium.config.Configuration;
 import io.debezium.data.vector.DoubleVector;
 import io.debezium.relational.Column;
@@ -398,8 +400,12 @@ public class CockroachDBValueConverterProviderTest {
                 .create();
     }
 
-    @SuppressWarnings("unchecked")
     private TableSchema schemaFor(Table table) {
+        return schemaFor(table, BinaryHandlingMode.BYTES);
+    }
+
+    @SuppressWarnings("unchecked")
+    private TableSchema schemaFor(Table table, BinaryHandlingMode binaryMode) {
         Configuration config = Configuration.create()
                 .with("database.hostname", "localhost")
                 .with("database.port", "26257")
@@ -410,9 +416,10 @@ public class CockroachDBValueConverterProviderTest {
                 .build();
         CockroachDBConnectorConfig connectorConfig = new CockroachDBConnectorConfig(config);
         TopicNamingStrategy<TableId> topicNamingStrategy = connectorConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+        CockroachDBValueConverterProvider valueConverterProvider = new CockroachDBValueConverterProvider(binaryMode);
         TableSchemaBuilder tableSchemaBuilder = new TableSchemaBuilder(
-                new CockroachDBValueConverterProvider(),
-                new CockroachDBDefaultValueConverter(),
+                valueConverterProvider,
+                new CockroachDBDefaultValueConverter(valueConverterProvider),
                 connectorConfig.schemaNameAdjuster(),
                 new CustomConverterRegistry(Collections.emptyList()),
                 connectorConfig.getSourceInfoStructMaker().schema(),
@@ -466,5 +473,54 @@ public class CockroachDBValueConverterProviderTest {
 
     private org.apache.kafka.connect.data.Field field(Column col, CockroachDBValueConverterProvider p) {
         return new org.apache.kafka.connect.data.Field(col.name(), 0, p.schemaBuilder(col).build());
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Default of a BYTES column (debezium/dbz#3249): the schema of a table whose BYTES
+    // column has a default has to build with every binary.handling.mode, and the default has
+    // to be the value of the default in the form of the emitted values. With base64 or hex the
+    // schema did not build, so the task did not start.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void schemaOfBytesColumnWithDefaultBuildsWithEveryBinaryHandlingMode() {
+        Table table = Table.editor()
+                .tableId(new TableId("defaultdb", "public", "files"))
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("b").type("BYTES").jdbcType(Types.BINARY).optional(true)
+                        .defaultValueExpression("'\\x0102ff':::BYTES").create())
+                .setPrimaryKeyNames("id")
+                .create();
+
+        Object bytesDefault = schemaFor(table, BinaryHandlingMode.BYTES).valueSchema().field("b").schema().defaultValue();
+        assertThat(bytesDefault).isInstanceOf(ByteBuffer.class);
+        assertThat(((ByteBuffer) bytesDefault).array()).containsExactly(0x01, 0x02, 0xff);
+
+        assertThat(schemaFor(table, BinaryHandlingMode.BASE64).valueSchema().field("b").schema().defaultValue()).isEqualTo("AQL/");
+        assertThat(schemaFor(table, BinaryHandlingMode.BASE64_URL_SAFE).valueSchema().field("b").schema().defaultValue()).isEqualTo("AQL_");
+        assertThat(schemaFor(table, BinaryHandlingMode.HEX).valueSchema().field("b").schema().defaultValue()).isEqualTo("0102ff");
+    }
+
+    @Test
+    void recordWithBytesDefaultSerializesWithEveryBinaryHandlingMode() throws Exception {
+        Table table = Table.editor()
+                .tableId(new TableId("defaultdb", "public", "files"))
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("b").type("BYTES").jdbcType(Types.BINARY).optional(true)
+                        .defaultValueExpression("'\\x0102ff':::BYTES").create())
+                .setPrimaryKeyNames("id")
+                .create();
+
+        for (BinaryHandlingMode mode : BinaryHandlingMode.values()) {
+            TableSchema tableSchema = schemaFor(table, mode);
+            Struct value = tableSchema.valueFromColumnData(new Object[]{ 1L, new byte[]{ 0x0a } });
+            try (JsonConverter jsonConverter = new JsonConverter()) {
+                Map<String, Object> converterConfig = new HashMap<>();
+                converterConfig.put("schemas.enable", "true");
+                converterConfig.put("converter.type", "value");
+                jsonConverter.configure(converterConfig);
+                assertThat(jsonConverter.fromConnectData("test.public.files", tableSchema.valueSchema(), value)).as(mode.getValue()).isNotEmpty();
+            }
+        }
     }
 }
