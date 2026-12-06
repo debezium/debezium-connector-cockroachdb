@@ -287,6 +287,55 @@ public class CockroachDBSnapshotValuesIT extends AbstractCockroachDBPipelineIT {
     }
 
     /**
+     * A surrogate key and a custom message key can have the same value in several rows, also {@code NULL} when
+     * the column has a unique index (debezium/dbz#3261). The chunks of these snapshots are smaller than the
+     * number of rows that share a value, so chunks end among such rows.
+     */
+    @Test
+    public void shouldReadEveryRowWhenRowsShareAValueOfTheColumnsThatOrderTheChunks() throws Exception {
+        String database = "snapshot_shared_key_testdb";
+        connection = openDatabase(database);
+        sql("CREATE TABLE k_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        sql("CREATE TABLE k_refs (id INT8 PRIMARY KEY, ref INT8 UNIQUE)");
+        sql("INSERT INTO k_refs VALUES (1, NULL), (2, NULL), (3, NULL), (4, NULL), (5, NULL), (6, 60), (7, 70), (8, 80), (9, 90)");
+        sql("CREATE TABLE k_groups (id INT8 PRIMARY KEY, grp INT8 NOT NULL, INDEX (grp))");
+        sql("INSERT INTO k_groups VALUES (1, 1), (2, 1), (3, 1), (4, 1), (5, 2), (6, 2), (7, 2), (8, 3)");
+        sql("CREATE TABLE k_keys (id INT8 PRIMARY KEY, grp INT8 NOT NULL, INDEX (grp))");
+        sql("INSERT INTO k_keys VALUES (1, 1), (2, 1), (3, 1), (4, 2), (5, 2), (6, 2), (7, 3)");
+
+        Map<String, String> config = baseConnectorConfig("snapshot-shared-key-test", database, "public.k_signal,public.k_refs,public.k_groups,public.k_keys");
+        config.put("signal.data.collection", database + ".public.k_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        config.put("message.key.columns", database + ".public.k_keys:grp");
+        startTask(config);
+
+        Map<String, Integer> rows = Map.of("k_refs", 9, "k_groups", 8, "k_keys", 7);
+        Map<String, Map<Long, SourceRecord>> events = collect(record -> !isIncrementalSnapshotRead(record), rows, 90);
+        assertThat(rowsOf(events)).as("The initial scan of the changefeed delivers every row").isEqualTo(new TreeMap<>(rows));
+
+        sql("INSERT INTO k_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": [\"" + database
+                + ".public.k_refs\"], \"type\": \"incremental\", \"surrogate-key\": \"ref\"}')");
+        Map<String, Map<Long, SourceRecord>> snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, Map.of("k_refs", 9), 90);
+        assertThat(idsOf(snapshot, "k_refs")).as("A surrogate key that is NULL in more rows than a chunk has")
+                .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+
+        sql("INSERT INTO k_signal VALUES ('snapshot-2', 'execute-snapshot', '{\"data-collections\": [\"" + database
+                + ".public.k_groups\"], \"type\": \"incremental\", \"surrogate-key\": \"grp\"}')");
+        snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, Map.of("k_groups", 8), 90);
+        assertThat(idsOf(snapshot, "k_groups")).as("A surrogate key that has the same value in more rows than a chunk has")
+                .containsExactly(1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L);
+
+        // The snapshot holds the rows of a chunk by their record key, so the rows of one chunk that have the
+        // same custom message key replace each other: of the chunks (1, 2), (3, 4), (5, 6) and (7) the rows 1
+        // and 5. The last record of every key is the last row that has it, as after the initial scan.
+        sql("INSERT INTO k_signal VALUES ('snapshot-3', 'execute-snapshot', '{\"data-collections\": [\"" + database
+                + ".public.k_keys\"], \"type\": \"incremental\"}')");
+        snapshot = collect(CockroachDBSnapshotValuesIT::isIncrementalSnapshotRead, Map.of("k_keys", 5), 90);
+        assertThat(idsOf(snapshot, "k_keys")).as("A custom message key that has the same value in more rows than a chunk has")
+                .containsExactly(2L, 3L, 4L, 6L, 7L);
+    }
+
+    /**
      * A session of the connector can have other settings than the ones that the JDBC driver gives it, from
      * {@code database.initial.statements} or from the defaults of its role. The text of a {@code FLOAT8} and
      * of a {@code BYTES} value, which bound the chunks, depends on them, and so does the JSON of an
