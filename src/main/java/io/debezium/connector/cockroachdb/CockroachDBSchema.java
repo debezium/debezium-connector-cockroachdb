@@ -135,9 +135,10 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
             final Connection session = connection.connection();
             final BigDecimal clusterTime = clusterTimeOf(session);
             connection.readSchema(tables(), null, null, getTableFilter(), null, true);
+            final ComputedColumns computedColumns = ofAllTables(connection);
             for (TableId tableId : List.copyOf(tables().tableIds())) {
                 final Table table = tables().forTable(tableId);
-                final Table captured = withoutColumnsThatNoEventCarries(connection, table);
+                final Table captured = withoutColumnsThatNoEventCarries(computedColumns, table);
                 if (captured != table) {
                     tables().overwriteTable(captured);
                 }
@@ -225,7 +226,7 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
         if (temp.size() == 0) {
             return null;
         }
-        return withoutColumnsThatNoEventCarries(connection, temp.forTable(tableId));
+        return withoutColumnsThatNoEventCarries(ofOneTable(connection), temp.forTable(tableId));
     }
 
     /**
@@ -250,10 +251,10 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
         return table == null ? List.of() : table.primaryKeyColumnNames();
     }
 
-    private Table withoutColumnsThatNoEventCarries(CockroachDBConnection connection, Table table) throws SQLException {
+    private Table withoutColumnsThatNoEventCarries(ComputedColumns computedColumns, Table table) throws SQLException {
         // Only a table with a computed column can have a virtual one, and most tables have none.
         final Set<String> virtual = table.columns().stream().anyMatch(Column::isGenerated)
-                ? connection.readVirtualColumns(table.id())
+                ? computedColumns.virtualColumnsOf(table.id())
                 : Set.of();
         if (virtual.isEmpty()) {
             virtualColumns.remove(table.id());
@@ -261,7 +262,7 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
             return table;
         }
         final Set<String> shardColumns = table.primaryKeyColumnNames().stream().anyMatch(virtual::contains)
-                ? connection.readShardColumnOfPrimaryKey(table.id())
+                ? computedColumns.shardColumnOfPrimaryKey(table.id())
                 : Set.of();
         virtualColumns.put(table.id(), Set.copyOf(virtual));
         final Table captured = withoutColumnsThatNoEventCarries(table, virtual, shardColumns);
@@ -275,6 +276,63 @@ public class CockroachDBSchema extends RelationalDatabaseSchema {
                 + "table is captured with the columns {} and the record key {}", table.id(), virtual,
                 captured.retrieveColumnNames(), captured.primaryKeyColumnNames());
         return captured;
+    }
+
+    /**
+     * The catalog reads for the computed columns of tables. The catalog of CockroachDB has no index on the names
+     * of tables: a read for one table takes as long as a read for all tables of the database, a time that grows
+     * with their number. The read of all table definitions therefore reads the catalog once for all tables.
+     */
+    private interface ComputedColumns {
+
+        Set<String> virtualColumnsOf(TableId tableId) throws SQLException;
+
+        Set<String> shardColumnOfPrimaryKey(TableId tableId) throws SQLException;
+    }
+
+    private static ComputedColumns ofOneTable(CockroachDBConnection connection) {
+        return new ComputedColumns() {
+
+            @Override
+            public Set<String> virtualColumnsOf(TableId tableId) throws SQLException {
+                return connection.readVirtualColumns(tableId);
+            }
+
+            @Override
+            public Set<String> shardColumnOfPrimaryKey(TableId tableId) throws SQLException {
+                return connection.readShardColumnOfPrimaryKey(tableId);
+            }
+        };
+    }
+
+    /** Reads the catalog when the first table has a computed column, and then once for all tables. */
+    private static ComputedColumns ofAllTables(CockroachDBConnection connection) {
+        return new ComputedColumns() {
+
+            private Map<TableId, Set<String>> virtualByTable;
+            private Map<TableId, String> shardColumnByTable;
+
+            @Override
+            public Set<String> virtualColumnsOf(TableId tableId) throws SQLException {
+                if (virtualByTable == null) {
+                    virtualByTable = connection.readVirtualColumns();
+                }
+                return virtualByTable.getOrDefault(withoutCatalog(tableId), Set.of());
+            }
+
+            @Override
+            public Set<String> shardColumnOfPrimaryKey(TableId tableId) throws SQLException {
+                if (shardColumnByTable == null) {
+                    shardColumnByTable = connection.readShardColumnsOfPrimaryKeys();
+                }
+                final String shardColumn = shardColumnByTable.get(withoutCatalog(tableId));
+                return shardColumn == null ? Set.of() : Set.of(shardColumn);
+            }
+
+            private TableId withoutCatalog(TableId tableId) {
+                return new TableId(null, tableId.schema(), tableId.table());
+            }
+        };
     }
 
     /**
