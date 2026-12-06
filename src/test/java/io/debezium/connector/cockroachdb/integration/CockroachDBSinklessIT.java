@@ -364,7 +364,12 @@ public class CockroachDBSinklessIT {
             stmt.execute("CREATE TABLE sinkless_window_rows (id INT8 PRIMARY KEY, a STRING, b INT8 NOT NULL DEFAULT 0, c STRING)");
             stmt.execute("INSERT INTO sinkless_window_rows VALUES (1, 'a1', 11, 'c1'), (2, 'a2', 12, 'c2'), (3, 'a3', 13, 'c3'), "
                     + "(4, 'a4', 14, 'c4'), (5, 'a5', 15, 'c5'), (6, 'a6', 16, 'c6')");
-            stmt.execute("CREATE TABLE sinkless_window_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+            // The constraint makes the insert of a signal take a second, so that two seconds pass between the
+            // queries of two chunks. Measured on v26.4.2: the changefeed can deliver the signal that closes a
+            // window within milliseconds, the queries of the chunks then follow each other without a pause,
+            // and in such a run the statement that drops the column ended only after the snapshot.
+            stmt.execute("CREATE TABLE sinkless_window_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING, "
+                    + "CONSTRAINT pause CHECK (pg_sleep(1.0)))");
         }
         final Map<String, String> config = sinklessConfig();
         config.put("table.include.list", "public.sinkless_window_signal,public.sinkless_window_rows");
@@ -385,8 +390,10 @@ public class CockroachDBSinklessIT {
                     + DATABASE_NAME + ".public.sinkless_window_rows\", \"filter\": \"pg_sleep(1.0)\"}]}')");
             assertThat(aChunkQueryRuns(stmt)).as("The query of the first chunk runs").isTrue();
             // The statement waits for the query of the first chunk, which has the rows 1 and 2. Its end is a
-            // schema change of the changefeed, and the snapshot is reading the next chunk by then.
+            // schema change of the changefeed, and the snapshot has chunks to read after it.
+            final long start = System.currentTimeMillis();
             stmt.execute("ALTER TABLE sinkless_window_rows DROP COLUMN b");
+            LOGGER.info("The statement that drops the column took {} ms", System.currentTimeMillis() - start);
             assertThat(aChunkQueryRuns(stmt)).as("The query of a later chunk runs").isTrue();
             // A change that the query that is running does not see.
             stmt.execute("UPDATE sinkless_window_rows SET a = 'a3 new' WHERE id = 3");
