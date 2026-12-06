@@ -16,6 +16,7 @@ import java.util.stream.Collectors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.debezium.DebeziumException;
 import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.EventDispatcher;
@@ -119,5 +120,18 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
         LOGGER.debug("Refreshing table '{}' schema for incremental snapshot.", table.id());
         cockroachDBConnection.withRetries(() -> cockroachDBSchema.refreshTable(cockroachDBConnection, table.id()));
         return cockroachDBSchema.tableFor(table.id());
+    }
+
+    /**
+     * Reads a table that the connector has not registered in the form in which it captures every table, which
+     * leaves out the virtual computed columns that no event carries. See {@link CockroachDBSchema}.
+     */
+    @Override
+    protected Table readSchemaForTable(TableId tableId) throws SQLException {
+        final Table table = cockroachDBConnection.withRetries(() -> cockroachDBSchema.readTable(cockroachDBConnection, tableId));
+        if (table == null) {
+            throw new DebeziumException("Failed to populate table with schema for " + tableId);
+        }
+        return table;
     }
 }

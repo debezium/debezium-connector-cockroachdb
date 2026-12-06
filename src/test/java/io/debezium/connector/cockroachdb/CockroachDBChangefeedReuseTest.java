@@ -23,9 +23,11 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.junit.jupiter.api.Test;
@@ -40,6 +42,8 @@ import io.debezium.config.Configuration;
 import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 
 import ch.qos.logback.classic.Logger;
@@ -110,6 +114,80 @@ public class CockroachDBChangefeedReuseTest {
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("1002")
                 .hasMessageContaining("initial_only");
+    }
+
+    @Test
+    void tellsWhetherAChangefeedSetsVirtualColumnsToNull() {
+        // The descriptions that CockroachDB v25.4 shows. It writes the name of the option in lower case, and
+        // it accepts the value in lower case only.
+        final String setToNull = "CREATE CHANGEFEED FOR TABLE reprodb.public.people INTO 'kafka://kafka:9092?topic_prefix=repro.' "
+                + "WITH OPTIONS (envelope = 'enriched', resolved = '10s', updated, virtual_columns = 'null')";
+        final String omitted = "CREATE CHANGEFEED FOR TABLE reprodb.public.people INTO 'kafka://kafka:9092?topic_prefix=repro.' "
+                + "WITH OPTIONS (envelope = 'enriched', virtual_columns = 'omitted')";
+        final String inAValue = "CREATE CHANGEFEED FOR TABLE reprodb.public.people INTO 'kafka://kafka:9092?topic_prefix=repro.' "
+                + "WITH OPTIONS (envelope = 'enriched', metrics_label = e'virtual_columns = \\'null\\'', updated)";
+
+        assertThat(CockroachDBStreamingChangeEventSource.changefeedSetsVirtualColumnsToNull(setToNull)).isTrue();
+        assertThat(CockroachDBStreamingChangeEventSource.changefeedSetsVirtualColumnsToNull(omitted)).isFalse();
+        assertThat(CockroachDBStreamingChangeEventSource.changefeedSetsVirtualColumnsToNull(WITH_DIFF)).isFalse();
+        assertThat(CockroachDBStreamingChangeEventSource.changefeedSetsVirtualColumnsToNull(inAValue)).isFalse();
+        assertThat(CockroachDBStreamingChangeEventSource.changefeedSetsVirtualColumnsToNull(null)).isFalse();
+    }
+
+    @Test
+    void tellsWhetherTheConfigurationSetsVirtualColumnsToNull() {
+        assertThat(source(Map.of()).newChangefeedsSetVirtualColumnsToNull()).isFalse();
+        assertThat(source(Map.of("cockroachdb.changefeed.sink.options", "min_checkpoint_frequency = '10s', virtual_columns='null'"))
+                .newChangefeedsSetVirtualColumnsToNull()).isTrue();
+        assertThat(source(Map.of("cockroachdb.changefeed.sink.options", "metrics_label = 'virtual_columns = null'"))
+                .newChangefeedsSetVirtualColumnsToNull()).isFalse();
+        assertThat(source(Map.of("cockroachdb.changefeed.sink.options", "VIRTUAL_COLUMNS = 'null'")).newChangefeedsSetVirtualColumnsToNull()).isTrue();
+        assertThat(source(Map.of("cockroachdb.changefeed.sink.options", "virtual_columns = 'omitted'")).newChangefeedsSetVirtualColumnsToNull()).isFalse();
+    }
+
+    @Test
+    void refusesVirtualColumnsNullForATableWithAVirtualColumnInThePrimaryKey() throws Exception {
+        // CREATE TABLE people (a INT8 NOT NULL, name STRING NOT NULL, lname STRING NOT NULL AS (lower(name)) VIRTUAL,
+        // PRIMARY KEY (lname, a)): with the option the message key is {"a": 1} and the row has lname: null.
+        final TableId people = new TableId("reprodb", "public", "people");
+        final CockroachDBSchema schema = mock(CockroachDBSchema.class);
+        when(schema.tableFor(people)).thenReturn(Table.editor().tableId(people)
+                .addColumn(Column.editor().name("a").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("name").type("STRING").jdbcType(Types.VARCHAR).optional(false).create())
+                .addColumn(Column.editor().name("lname").type("STRING").jdbcType(Types.VARCHAR).optional(false).create())
+                .setPrimaryKeyNames("lname", "a").create());
+        when(schema.virtualColumnsOf(people)).thenReturn(Set.of("lname"));
+        when(schema.tableFor(ACCT)).thenReturn(Table.editor().tableId(ACCT)
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .setPrimaryKeyNames("id").create());
+        when(schema.virtualColumnsOf(ACCT)).thenReturn(Set.of("crdb_internal_id_shard_16"));
+
+        final CockroachDBStreamingChangeEventSource configured = new CockroachDBStreamingChangeEventSource(
+                connectorConfig(Map.of("cockroachdb.changefeed.sink.options", "virtual_columns = 'null'")), null, schema, null, null);
+        assertThatThrownBy(() -> configured.checkVirtualKeyColumns(List.of(ACCT, people)))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("virtual_columns = 'null'")
+                .hasMessageContaining("reprodb.public.people")
+                .hasMessageContaining("lname")
+                .hasMessageContaining("cockroachdb.changefeed.sink.options");
+        // A table whose virtual columns are no part of its primary key is captured with the option.
+        configured.checkVirtualKeyColumns(List.of(ACCT));
+
+        final CockroachDBStreamingChangeEventSource unset = new CockroachDBStreamingChangeEventSource(connectorConfig(Map.of()), null, schema, null, null);
+        unset.checkVirtualKeyColumns(List.of(ACCT, people));
+
+        // A changefeed that runs already has the options with which it was created.
+        final String job = "CREATE CHANGEFEED FOR TABLE reprodb.public.people INTO 'kafka://kafka:9092?topic_prefix=repro.' "
+                + "WITH OPTIONS (enriched_properties = 'source', envelope = 'enriched', full_table_name, resolved = '10s', updated, "
+                + "virtual_columns = 'null')";
+        assertThatThrownBy(() -> unset.changefeedExists(connectionListing("1031", "running", job), people, List.of(people)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("1031")
+                .hasMessageContaining("virtual_columns = 'null'")
+                .hasMessageContaining("lname")
+                .hasMessageContaining("ALTER CHANGEFEED 1031 UNSET virtual_columns");
+        final String jobOfOtherTable = job.replace("reprodb.public.people", "reprodb.public.acct");
+        assertThat(unset.changefeedExists(connectionListing("1032", "running", jobOfOtherTable), ACCT, List.of(ACCT))).isTrue();
     }
 
     @Test
