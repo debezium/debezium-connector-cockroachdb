@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.LongStream;
 
 import org.apache.kafka.common.metrics.PluginMetrics;
 import org.apache.kafka.connect.data.Struct;
@@ -47,6 +48,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
+import io.debezium.junit.logging.LogInterceptor;
 
 /**
  * Regression test for dbz#2154: on restart the connector must resume the intermediate changefeed
@@ -760,6 +762,90 @@ public class CockroachDBRestartResumeIT {
 
         assertThat(afterRestart).as("the change that the stopped changefeed had not delivered").containsEntry("low_stopped#1", "c, snapshot=false");
         assertThat(storedCursor).as("stored cursor when one changefeed had stopped").isLessThan(changedAt);
+    }
+
+    /**
+     * An incremental snapshot continues after a restart of the connector, with the rows after the last row that
+     * it had emitted (debezium/dbz#3262). The offsets that the restart finds are the offsets of the record of
+     * that row, as Kafka Connect stores them when the connector stops after that record.
+     */
+    @Test
+    public void shouldContinueAnIncrementalSnapshotAfterARestart() throws Exception {
+        final int rows = 12;
+        String hostBootstrap = kafka.getBootstrapServers().replaceFirst("^PLAINTEXT://", "");
+        Map<String, String> config = baseConfig(hostBootstrap);
+        config.put("name", "snapshotrestart-test");
+        config.put("database.server.name", "snapshotrestart-test");
+        config.put("topic.prefix", "snapshotrestart-test");
+        config.put("database.dbname", "snapshotrestart_testdb");
+        config.put("table.include.list", "public.restart_signal,public.restart_rows");
+        config.put("signal.data.collection", "snapshotrestart_testdb.public.restart_signal");
+        config.put("incremental.snapshot.chunk.size", "2");
+        config.put("cockroachdb.changefeed.enriched.properties", "source,schema");
+
+        String adminUrl = cockroachdb.getJdbcUrl().replace("/postgres", "/defaultdb");
+        try (Connection db = DriverManager.getConnection(adminUrl, cockroachdb.getUsername(), cockroachdb.getPassword());
+                Statement stmt = db.createStatement()) {
+            stmt.execute("CREATE DATABASE IF NOT EXISTS snapshotrestart_testdb");
+            stmt.execute("CREATE TABLE snapshotrestart_testdb.public.restart_rows (id INT8 PRIMARY KEY, name STRING NOT NULL)");
+            stmt.execute("INSERT INTO snapshotrestart_testdb.public.restart_rows SELECT i, 'name-' || i::STRING FROM generate_series(1, " + rows + ") AS g(i)");
+            stmt.execute("CREATE TABLE snapshotrestart_testdb.public.restart_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        }
+        AtomicReference<Map<String, Object>> persistedOffset = new AtomicReference<>(null);
+
+        // --- Run 1 starts the snapshot. ---
+        task1 = new CockroachDBConnectorTask();
+        task1.initialize(contextReturning(persistedOffset));
+        startTask(task1, config);
+        try (Connection db = DriverManager.getConnection(adminUrl, cockroachdb.getUsername(), cockroachdb.getPassword());
+                Statement stmt = db.createStatement()) {
+            // The changefeed delivers a row that is written after it has started.
+            boolean runs = false;
+            for (int i = 0; i < 60 && !runs; i++) {
+                try (var rs = stmt.executeQuery("SELECT count(*) FROM [SHOW CHANGEFEED JOBS] WHERE status = 'running' "
+                        + "AND description LIKE '%topic_prefix=snapshotrestart-test.''%'")) {
+                    runs = rs.next() && rs.getInt(1) > 0;
+                }
+                if (!runs) {
+                    Thread.sleep(500);
+                }
+            }
+            assertThat(runs).as("Run 1 should start a changefeed").isTrue();
+            stmt.execute("INSERT INTO snapshotrestart_testdb.public.restart_signal VALUES ('snapshot-1', 'execute-snapshot', "
+                    + "'{\"data-collections\": [\"snapshotrestart_testdb.public.restart_rows\"], \"type\": \"incremental\"}')");
+        }
+        List<SourceRecord> firstRun = new ArrayList<>();
+        for (int i = 0; i < 120 && IncrementalSnapshotRecords.ids(firstRun, "restart_rows").size() < 3; i++) {
+            firstRun.addAll(poll(task1));
+            Thread.sleep(1000);
+        }
+        assertThat(IncrementalSnapshotRecords.ids(firstRun, "restart_rows")).as("Rows of the snapshot in run 1").startsWith(1L, 2L, 3L);
+        task1.stop();
+        task1 = null;
+        // The connector has stopped after the record of row 3, which is the first row of the second chunk.
+        persistedOffset.set(new HashMap<>(firstRun.get(IncrementalSnapshotRecords.indexOf(firstRun, "restart_rows", 3)).sourceOffset()));
+
+        // --- Run 2 continues after row 3, and reads the table to its end. ---
+        LogInterceptor pipeline = new LogInterceptor("io.debezium.pipeline");
+        String finished = "incremental snapshotting of table 'snapshotrestart_testdb.public.restart_rows' finished";
+        task2 = new CockroachDBConnectorTask();
+        task2.initialize(contextReturning(persistedOffset));
+        startTask(task2, config);
+        List<SourceRecord> secondRun = new ArrayList<>();
+        for (int i = 0; i < 60 && !pipeline.containsMessage(finished); i++) {
+            secondRun.addAll(poll(task2));
+            Thread.sleep(1000);
+        }
+        // The rows of the last chunk are emitted before the query that finds no more rows.
+        for (int i = 0; i < 3; i++) {
+            secondRun.addAll(poll(task2));
+            Thread.sleep(1000);
+        }
+
+        assertThat(IncrementalSnapshotRecords.ids(secondRun, "restart_rows")).as("Rows of the snapshot after the restart")
+                .containsExactlyElementsOf(LongStream.rangeClosed(4, rows).boxed().toList());
+        assertThat(pipeline.containsMessage(finished)).as("The snapshot has read the table to its end").isTrue();
+        assertThat(pipeline.containsMessage("skipping and continuing streaming")).as("The snapshot has skipped the table").isFalse();
     }
 
     @Test
