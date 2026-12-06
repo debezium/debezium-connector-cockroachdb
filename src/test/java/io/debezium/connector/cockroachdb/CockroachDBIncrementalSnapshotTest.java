@@ -6,16 +6,20 @@
 package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 
 import java.sql.Types;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import org.apache.kafka.connect.data.Schema;
@@ -25,10 +29,17 @@ import org.junit.jupiter.api.Test;
 import org.slf4j.LoggerFactory;
 
 import io.debezium.config.Configuration;
+import io.debezium.connector.SnapshotRecord;
+import io.debezium.connector.cockroachdb.connection.CockroachDBChunkQueryBuilder;
 import io.debezium.connector.cockroachdb.connection.CockroachDBConnection;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.signal.SignalPayload;
+import io.debezium.pipeline.signal.actions.snapshotting.AdditionalCondition;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
+import io.debezium.pipeline.source.snapshot.incremental.AbstractIncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
+import io.debezium.pipeline.source.snapshot.incremental.DataCollection;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotContext;
 import io.debezium.pipeline.source.spi.DataChangeEventListener;
@@ -428,10 +439,11 @@ public class CockroachDBIncrementalSnapshotTest {
     public void snapshotReadsTheChunkAgainWhenTheDefinitionOfItsTableHasChanged() throws Exception {
         SignalBasedIncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
         context.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
-        // The snapshot has emitted the rows up to 2. The window of that chunk closes, and the snapshot reads
-        // the chunk with the rows 3 and 4. The signal that opens the window of that chunk has not arrived yet.
+        // The chunk before ended with row 2, which a change has dropped, so the last row that the snapshot has
+        // emitted is row 1. The window of that chunk closes, and the snapshot reads the chunk with the rows 3
+        // and 4. The signal that opens the window of that chunk has not arrived yet.
         context.startNewChunk();
-        context.sendEvent(new Object[]{ "2" });
+        context.sendEvent(new Object[]{ "1" });
         context.nextChunkPosition(new Object[]{ "2" });
         OffsetContext offsets = offsetsWith(context);
         SnapshotUnderTest snapshot = new SnapshotUnderTest(createConfig(Map.of()));
@@ -598,6 +610,314 @@ public class CockroachDBIncrementalSnapshotTest {
         assertThat(context.deduplicationNeeded()).isFalse();
     }
 
+    // ---------------------------------------------------------------------------------------
+    // An incremental snapshot across a restart of the connector (debezium/dbz#3262). The offsets
+    // have the tables of the snapshot, the last row that it has emitted and the last key of the
+    // current table, and the connector continues the snapshot from them.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void offsetsHaveTheStateOfARunningIncrementalSnapshot() {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config);
+
+        IncrementalSnapshotContext<TableId> snapshot = snapshotOf(afterARestart(config, stopped));
+
+        assertThat(snapshot.snapshotRunning()).isTrue();
+        assertThat(snapshot.getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS);
+        assertThat(snapshot.getDataCollections()).extracting(table -> table.getCorrelationId().orElse(null)).containsOnly("signal-1");
+        assertThat(snapshot.chunkEndPosititon()).containsExactly("40");
+        assertThat(snapshot.maximumKey().orElse(null)).containsExactly("99");
+    }
+
+    @Test
+    public void offsetsKeepTheConditionAndTheSurrogateKeyOfTheSignal() {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = new CockroachDBOffsetContext(config);
+        AdditionalCondition condition = AdditionalCondition.AdditionalConditionBuilder.builder()
+                .dataCollection(Pattern.compile("testdb\\.public\\.notes")).filter("id > 5").build();
+        snapshotOf(stopped).addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(condition), "text");
+
+        DataCollection<TableId> table = snapshotOf(afterARestart(config, stopped)).currentDataCollectionId();
+
+        assertThat(table.getId()).isEqualTo(NOTES);
+        assertThat(table.getAdditionalCondition().orElse(null)).contains("id > 5");
+        assertThat(table.getSurrogateKey()).contains("text");
+    }
+
+    @Test
+    public void offsetsHaveNoStateOfAnIncrementalSnapshotThatHasEnded() {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config);
+        assertThat(offsets.getOffset().keySet()).anyMatch(CockroachDBIncrementalSnapshotTest::isOfAnIncrementalSnapshot);
+
+        // The snapshot reads both tables to their end.
+        snapshotOf(offsets).nextDataCollection();
+        snapshotOf(offsets).nextDataCollection();
+
+        assertThat(offsets.getOffset().keySet()).noneMatch(CockroachDBIncrementalSnapshotTest::isOfAnIncrementalSnapshot);
+        assertThat(snapshotOf(afterARestart(config, offsets)).snapshotRunning()).isFalse();
+    }
+
+    @Test
+    public void offsetsOfARowOfTheInitialScanHaveTheStateOfTheIncrementalSnapshot() {
+        // The initial scan of a changefeed is part of the stream. A signal that arrives during it starts an
+        // incremental snapshot, and the rows of the scan that follow are records like every other one.
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config);
+        offsets.markSnapshotRecord(SnapshotRecord.TRUE);
+
+        assertThat(snapshotOf(afterARestart(config, offsets)).snapshotRunning()).isTrue();
+    }
+
+    @Test
+    public void snapshotContinuesAfterARestartWithTheRowsAfterTheLastOneThatItHasEmitted() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config, tableWithoutDeclaredPrimaryKey());
+        snapshot.nextChunkHas(41L, 42L);
+
+        snapshot.init(null, offsets);
+
+        assertThat(snapshot.startsOfChunks).containsExactly("40");
+        assertThat(snapshot.keysToEmit()).containsExactly(41L, 42L);
+        assertThat(snapshotOf(offsets).maximumKey().orElse(null)).containsExactly("99");
+        // A change of one of these rows that arrives from now on drops the row.
+        assertThat(snapshotOf(offsets).deduplicationNeeded()).isTrue();
+    }
+
+    @Test
+    public void offsetsKeepTheLastRowOfTheSnapshotAfterARestartUntilTheSnapshotEmitsTheNextOne() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config, tableWithoutDeclaredPrimaryKey());
+        snapshot.nextChunkHas(41L, 42L);
+        snapshot.init(null, offsets);
+
+        // The connector emits a change before the window of that chunk closes, and stops again. The offsets
+        // of that record have the row that the snapshot had emitted last. Without a row there, the connector
+        // would read the table from its first row after the next start.
+        IncrementalSnapshotContext<TableId> stoppedAgain = snapshotOf(afterARestart(config, offsets));
+
+        assertThat(stoppedAgain.chunkEndPosititon()).containsExactly("40");
+        assertThat(stoppedAgain.maximumKey().orElse(null)).containsExactly("99");
+    }
+
+    @Test
+    public void snapshotReadsATableFromItsFirstRowWhenTheStoredRowDoesNotFitTheColumnsThatOrderItsChunks() throws Exception {
+        // The offsets are of a connector that ordered the chunks of the table by a custom message key and the
+        // primary key. The connector starts without that message key.
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = new CockroachDBOffsetContext(config);
+        snapshotOf(stopped).addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "");
+        snapshotOf(stopped).maximumKey(new Object[]{ "z", "99" });
+        snapshotOf(stopped).sendEvent(new Object[]{ "m", "40" });
+        CockroachDBOffsetContext offsets = afterARestart(config, stopped);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config, tableWithoutDeclaredPrimaryKey());
+        snapshot.nextChunkHas(1L, 2L);
+        Logger logger = (Logger) LoggerFactory.getLogger(CockroachDBSignalBasedIncrementalSnapshotChangeEventSource.class);
+        ListAppender<ILoggingEvent> log = new ListAppender<>();
+        log.start();
+        logger.addAppender(log);
+
+        try {
+            snapshot.init(null, offsets);
+        }
+        finally {
+            logger.detachAppender(log);
+            log.stop();
+        }
+
+        assertThat(snapshot.startsOfChunks).containsExactly("start");
+        // The read of the chunk asks for the last key of the table again as well.
+        assertThat(snapshot.lastKeyWasKnownAtChunks).containsExactly(false);
+        assertThat(log.list).anySatisfy(event -> {
+            assertThat(event.getLevel()).isEqualTo(Level.WARN);
+            assertThat(event.getFormattedMessage()).contains("testdb.public.notes", "from its first row");
+        });
+    }
+
+    @Test
+    public void snapshotOfATableWithoutTheSurrogateKeyOfItsSignalDoesNotStopTheStartOfTheConnector() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = new CockroachDBOffsetContext(config);
+        snapshotOf(stopped).addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(), "dropped_column");
+        snapshotOf(stopped).maximumKey(new Object[]{ "z", "99" });
+        snapshotOf(stopped).sendEvent(new Object[]{ "m", "40" });
+        CockroachDBOffsetContext offsets = afterARestart(config, stopped);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config, tableWithoutDeclaredPrimaryKey());
+
+        snapshot.init(null, offsets);
+
+        // The read of the chunk reports the table and goes on to the next one.
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+    }
+
+    @Test
+    public void signalOfARunningSnapshotThatArrivesAgainAddsNoTable() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+        snapshot.nextChunkHas(41L, 42L);
+        snapshot.init(null, offsets);
+
+        // CockroachDB delivers the events since the cursor of the offsets again, and the signal is one of them.
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTables("testdb.public.notes", "testdb.public.accounts"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS);
+        assertThat(snapshot.chunksRead).isEqualTo(1);
+    }
+
+    @Test
+    public void signalThatArrivesAgainAddsTheTableThatTheSnapshotHasReadToItsEnd() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config);
+        // The snapshot has read the first table of the signal to its end.
+        snapshotOf(stopped).nextDataCollection();
+        CockroachDBOffsetContext offsets = afterARestart(config, stopped);
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTables("testdb.public.notes", "testdb.public.accounts"));
+
+        // The connector cannot tell this signal from a new one with its id, which asks for the table again.
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(ACCOUNTS, NOTES);
+    }
+
+    @Test
+    public void signalWithAnotherIdAddsItsTablesToARunningSnapshot() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-2", offsets), snapshotOfTables("testdb.public.notes"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS, NOTES);
+    }
+
+    @Test
+    public void signalWithoutAnIdIsNotTakenForOneThatArrivesAgain() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = new CockroachDBOffsetContext(config);
+        snapshotOf(offsets).addDataCollectionNamesToSnapshot(null, List.of("testdb.public.accounts"), List.of(), "");
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        snapshot.addDataCollectionNamesToSnapshot(signal(null, offsets), snapshotOfTables("testdb.public.notes"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(ACCOUNTS, NOTES);
+    }
+
+    @Test
+    public void signalWithTheIdOfARunningSnapshotAddsTheTablesThatTheSnapshotDoesNotHave() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        // Another signal has the id of the signal that started the snapshot, and one of its tables.
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTables("testdb.public.accounts", "testdb.public.orders"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS, ORDERS);
+    }
+
+    @Test
+    public void signalWithAPatternAndTheIdOfARunningSnapshotAddsTheTablesThatTheSnapshotDoesNotHave() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config, tableWithId(NOTES), tableWithId(ACCOUNTS), tableWithId(ORDERS));
+
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTables("testdb\\.public\\..*"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS, ORDERS);
+    }
+
+    @Test
+    public void signalWithTheIdOfARunningSnapshotAddsATableAgainForAnotherConditionOrSurrogateKey() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext offsets = afterARestart(config, offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(config));
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTablesWhere("id > 50", "", "testdb.public.accounts"));
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTablesWhere("", "region", "testdb.public.accounts"));
+
+        List<DataCollection<TableId>> tables = snapshotOf(offsets).getDataCollections();
+        assertThat(tables).extracting(DataCollection::getId).containsExactly(NOTES, ACCOUNTS, ACCOUNTS, ACCOUNTS);
+        assertThat(tables.get(2).getAdditionalCondition()).contains("(id > 50)");
+        assertThat(tables.get(3).getSurrogateKey()).contains("region");
+    }
+
+    @Test
+    public void signalWithAConditionAndASurrogateKeyThatArrivesAgainAddsNoTable() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        CockroachDBOffsetContext stopped = new CockroachDBOffsetContext(config);
+        IncrementalSnapshotContext<TableId> running = snapshotOf(stopped);
+        running.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes"), List.of(filterOf("testdb.public.notes", "id > 50")), "region");
+        running.maximumKey(new Object[]{ "99" });
+        running.sendEvent(new Object[]{ "40" });
+        // The offsets keep the condition in parentheses, and every start of the connector adds a pair of them.
+        CockroachDBOffsetContext offsets = afterARestart(config, afterARestart(config, stopped));
+        assertThat(snapshotOf(offsets).getDataCollections().get(0).getAdditionalCondition()).contains("(((id > 50)))");
+        SnapshotUnderTest snapshot = new SnapshotUnderTest(config);
+
+        snapshot.addDataCollectionNamesToSnapshot(signal("signal-1", offsets), snapshotOfTablesWhere("id > 50", "region", "testdb.public.notes"));
+
+        assertThat(snapshotOf(offsets).getDataCollections()).extracting(DataCollection::getId).containsExactly(NOTES);
+    }
+
+    private static final TableId ACCOUNTS = new TableId("testdb", "public", "accounts");
+    private static final TableId ORDERS = new TableId("testdb", "public", "orders");
+
+    @SuppressWarnings("unchecked")
+    private static IncrementalSnapshotContext<TableId> snapshotOf(CockroachDBOffsetContext offsets) {
+        return (IncrementalSnapshotContext<TableId>) offsets.getIncrementalSnapshotContext();
+    }
+
+    /** The offsets of a snapshot of two tables that has emitted the rows up to 40 of the first one. */
+    private static CockroachDBOffsetContext offsetsOfASnapshotThatHasEmittedTheRowsUpTo40(CockroachDBConnectorConfig config) {
+        CockroachDBOffsetContext offsets = new CockroachDBOffsetContext(config);
+        IncrementalSnapshotContext<TableId> snapshot = snapshotOf(offsets);
+        snapshot.addDataCollectionNamesToSnapshot("signal-1", List.of("testdb.public.notes", "testdb.public.accounts"), List.of(), "");
+        snapshot.maximumKey(new Object[]{ "99" });
+        snapshot.sendEvent(new Object[]{ "40" });
+        return offsets;
+    }
+
+    /** The offsets that a connector finds when it starts after one that has stopped with the given offsets. */
+    private static CockroachDBOffsetContext afterARestart(CockroachDBConnectorConfig config, CockroachDBOffsetContext stopped) {
+        return new CockroachDBOffsetContext.Loader(config).load(stopped.getOffset());
+    }
+
+    private static boolean isOfAnIncrementalSnapshot(String offsetKey) {
+        return offsetKey.startsWith(AbstractIncrementalSnapshotContext.INCREMENTAL_SNAPSHOT_KEY);
+    }
+
+    private static SignalPayload<CockroachDBPartition> signal(String id, OffsetContext offsets) {
+        return new SignalPayload<>(null, id, "execute-snapshot", null, offsets, Map.of());
+    }
+
+    private static SnapshotConfiguration snapshotOfTables(String... tables) {
+        // A signal without a surrogate key has an empty one.
+        return SnapshotConfiguration.Builder.builder().dataCollections(List.of(tables)).surrogateKey("").build();
+    }
+
+    private static SnapshotConfiguration snapshotOfTablesWhere(String condition, String surrogateKey, String... tables) {
+        SnapshotConfiguration.Builder signal = SnapshotConfiguration.Builder.builder().dataCollections(List.of(tables)).surrogateKey(surrogateKey);
+        if (!condition.isEmpty()) {
+            List.of(tables).forEach(table -> signal.addCondition(filterOf(table, condition)));
+        }
+        return signal.build();
+    }
+
+    private static AdditionalCondition filterOf(String table, String filter) {
+        return AdditionalCondition.AdditionalConditionBuilder.builder().dataCollection(Pattern.compile(table)).filter(filter).build();
+    }
+
+    private static Table tableWithId(TableId id) {
+        return Table.editor()
+                .tableId(id)
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .setPrimaryKeyNames("id")
+                .create();
+    }
+
     private static OffsetContext offsetsWith(IncrementalSnapshotContext<TableId> context) {
         OffsetContext offsets = mock(OffsetContext.class);
         doReturn(context).when(offsets).getIncrementalSnapshotContext();
@@ -614,11 +934,31 @@ public class CockroachDBIncrementalSnapshotTest {
         private boolean nextChunkIsOfTheNextTable;
         /** Where each chunk started that was read: the last row of the chunk before it, or "start". */
         private final List<String> startsOfChunks = new ArrayList<>();
+        /** For each chunk that was read, whether the snapshot knew the last key of the table. */
+        private final List<Boolean> lastKeyWasKnownAtChunks = new ArrayList<>();
 
+        /**
+         * @param tables the tables whose definition the connector has
+         */
         @SuppressWarnings("unchecked")
-        SnapshotUnderTest(CockroachDBConnectorConfig config) {
-            super(config, mock(CockroachDBConnection.class), mock(EventDispatcher.class), mock(CockroachDBSchema.class), Clock.system(),
+        SnapshotUnderTest(CockroachDBConnectorConfig config, Table... tables) {
+            super(config, connectionOf(config), mock(EventDispatcher.class), schemaWith(tables), Clock.system(),
                     mock(SnapshotProgressListener.class), mock(DataChangeEventListener.class), mock(NotificationService.class), List.of(NOTES));
+        }
+
+        private static CockroachDBConnection connectionOf(CockroachDBConnectorConfig config) {
+            CockroachDBConnection connection = mock(CockroachDBConnection.class);
+            doReturn(new CockroachDBChunkQueryBuilder<TableId>(config, connection)).when(connection).chunkQueryBuilder(any());
+            return connection;
+        }
+
+        private static CockroachDBSchema schemaWith(Table... tables) {
+            CockroachDBSchema schema = mock(CockroachDBSchema.class);
+            for (Table table : tables) {
+                doReturn(table).when(schema).tableFor(table.id());
+            }
+            doReturn(Arrays.stream(tables).map(Table::id).collect(Collectors.toCollection(LinkedHashSet::new))).when(schema).tableIds();
+            return schema;
         }
 
         static Struct keyOf(long id) {
@@ -663,6 +1003,7 @@ public class CockroachDBIncrementalSnapshotTest {
             }
             final Object[] start = context.chunkEndPosititon();
             startsOfChunks.add(start == null ? "start" : String.valueOf(start[0]));
+            lastKeyWasKnownAtChunks.add(context.maximumKey().isPresent());
             for (long id : nextChunk) {
                 hasRead(id);
                 context.nextChunkPosition(new Object[]{ String.valueOf(id) });
