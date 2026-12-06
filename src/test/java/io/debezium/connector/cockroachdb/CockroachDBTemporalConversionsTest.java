@@ -140,6 +140,28 @@ public class CockroachDBTemporalConversionsTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // A TIMESTAMPTZ in UTC (debezium/dbz#3252): the default of a column, which
+    // CockroachDB writes in the time zone of the session.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void zonedTimestampIsMovedToUtc() {
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-07-01T06:00:00-04")).isEqualTo("2026-07-01T10:00:00Z");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-07-01T15:30:00.5+05:30")).isEqualTo("2026-07-01T10:00:00.5Z");
+        // The offset of a time before the time zones has seconds.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("1800-01-01T07:03:58-04:56:02")).isEqualTo("1800-01-01T12:00:00Z");
+        // The date changes with the offset.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-12-31T20:00:00-05")).isEqualTo("2027-01-01T01:00:00Z");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-07-01T10:00:00Z")).isEqualTo("2026-07-01T10:00:00Z");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-07-01T10:00:00+00:00")).isEqualTo("2026-07-01T10:00:00Z");
+        // A value without an offset is in UTC.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("2026-07-01T10:00:00")).isEqualTo("2026-07-01T10:00:00Z");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc(null)).isNull();
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("")).isNull();
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("not-a-timestamp")).isNull();
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Values at the edges of the temporal types (debezium/dbz#3253). The texts are the
     // ones of a changefeed event on CockroachDB v25.4: a year of more than four digits has no
     // sign, a DATE before the common era has the suffix BC, a TIMESTAMP before the common era has
@@ -251,6 +273,22 @@ public class CockroachDBTemporalConversionsTest {
         assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("0000-12-31T23:59:59.999999Z")).isEqualTo("0000-12-31T23:59:59.999999Z");
         // The earliest timestamp of CockroachDB.
         assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("-4713-11-24T00:00:00Z")).isEqualTo("-4713-11-24T00:00:00Z");
+    }
+
+    @Test
+    public void infiniteZonedTimestampHasTheValueOfThePostgresConnector() {
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("294277-01-01T23:59:59.999999Z")).isEqualTo("infinity");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("-4714-11-23T00:00:00Z")).isEqualTo("-infinity");
+        // The default of a column is the SQL literal, and a value that was read already is read as itself.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("infinity")).isEqualTo("infinity");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestamp("-infinity")).isEqualTo("-infinity");
+        // Infinity has no time zone.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("infinity")).isEqualTo("infinity");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("-infinity")).isEqualTo("-infinity");
+        // The latest timestamp in a time zone ahead of UTC is in the year after, and it is no infinity.
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("294277-01-01T05:29:59.999999+05:30"))
+                .isEqualTo("+294276-12-31T23:59:59.999999Z");
+        assertThat(CockroachDBTemporalConversions.normalizeZonedTimestampToUtc("-0043-03-15T07:03:58-04:56:02")).isEqualTo("-0043-03-15T12:00:00Z");
     }
 
     @Test
