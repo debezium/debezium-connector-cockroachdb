@@ -36,6 +36,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
@@ -156,15 +158,42 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     private final Map<String, TableId> topicToTableMap = new HashMap<>();
 
     /**
+     * The fields that the events of a table carry as {@code null} and that the table definition does not have
+     * (see {@link #nullFieldsWithoutColumn}).
+     */
+    private final Map<TableId, Set<String>> fieldsWithoutColumn = new ConcurrentHashMap<>();
+
+    /** The differences of older events from the table definition that the log has a line for. */
+    private final Set<String> reportedDifferencesOfOlderEvents = ConcurrentHashMap.newKeySet();
+
+    /**
+     * For how long after a read of a table definition the connector does not read it again for the events
+     * that are older than it (see {@link #definitionFor}).
+     */
+    static final long DEFINITION_READ_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(10);
+
+    /**
+     * How long before the table definition was read a changefeed must have processed an event that has no
+     * {@code updated} timestamp for the event to count as older than the definition. The processing time is
+     * the clock of the node that emitted the event, and the time of the read is the clock of the node that
+     * answered it. CockroachDB keeps the clocks of its nodes within its {@code --max-offset} of each other,
+     * which is 500 ms unless a cluster is started with another value.
+     */
+    static final long PROCESSING_TIME_MARGIN_NANOS = TimeUnit.SECONDS.toNanos(5);
+
+    /**
+     * The processing time of an event is a number of nanoseconds since 1970. A smaller number than this one,
+     * which is in the year 2001, is no such time.
+     */
+    private static final long EARLIEST_PROCESSING_TIME_NANOS = 1_000_000_000_000_000_000L;
+
+    /**
      * Tracks whether the changefeed is still performing an initial scan.
      * Set to true when a changefeed is created with {@code initial_scan='yes'}
      * and cleared when the first resolved timestamp is received, which signals
      * that the initial scan phase has completed.
      */
     private volatile boolean initialScanInProgress = false;
-
-    /** Reads the timestamp that a changefeed with an initial scan gets as its cursor. */
-    private static final String CLUSTER_TIMESTAMP_QUERY = "SELECT cluster_logical_timestamp()::STRING";
 
     /** The SQLSTATE with which CockroachDB rejects a statement that the user has no privilege for. */
     private static final String INSUFFICIENT_PRIVILEGE = "42501";
@@ -692,7 +721,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             LOGGER.warn("Table(s) {} did not exist at the stored cursor {}, so their changefeed cannot start there. All of their "
                     + "rows were written after the cursor, so the changefeed starts with an initial scan (snapshot.mode={}).",
                     created, cursor, config.getSnapshotMode().getValue());
-            createScanningChangefeed(stmt, created, currentClusterTimestamp(stmt.getConnection()));
+            createScanningChangefeed(stmt, created, CockroachDBConnection.clusterTimestamp(stmt.getConnection()));
             LOGGER.info("Created changefeed for tables: {}", created);
         }
         return scanStarted;
@@ -747,7 +776,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             if (!INSUFFICIENT_PRIVILEGE.equals(e.getSQLState()) || cursor.equals(config.getChangefeedCursor())) {
                 throw e;
             }
-            final String start = currentClusterTimestamp(stmt.getConnection());
+            final String start = CockroachDBConnection.clusterTimestamp(stmt.getConnection());
             LOGGER.warn("CockroachDB rejected the stored cursor {} for the added table(s) {}: {}. It checks the privilege of the "
                     + "user as of the cursor, so a privilege that was granted later does not count. The connector did not "
                     + "capture these tables before, so their changefeed starts at the current time, {}. An incremental snapshot "
@@ -894,7 +923,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      */
     boolean executeSinkChangefeed(Statement stmt, List<TableId> tables, String cursor, boolean hasPriorOffset)
             throws SQLException {
-        final String startCursor = needsScanCursor(cursor, hasPriorOffset) ? currentClusterTimestamp(stmt.getConnection()) : cursor;
+        final String startCursor = needsScanCursor(cursor, hasPriorOffset) ? CockroachDBConnection.clusterTimestamp(stmt.getConnection()) : cursor;
         String query = buildSinkChangefeedQuery(tables, startCursor, hasPriorOffset);
         LOGGER.debug("Changefeed query: {}", query);
         try {
@@ -909,7 +938,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                 throw hasPriorOffset && cursor != null ? withPrivilegeHint(withSnapshotModeHint(e)) : e;
             }
             logInvalidCursorRecovery(e);
-            final String recoveryCursor = needsScanCursor(null, false) ? currentClusterTimestamp(stmt.getConnection()) : null;
+            final String recoveryCursor = needsScanCursor(null, false) ? CockroachDBConnection.clusterTimestamp(stmt.getConnection()) : null;
             String recoveryQuery = buildSinkChangefeedQuery(tables, recoveryCursor, false);
             LOGGER.debug("Invalid-cursor recovery changefeed query: {}", recoveryQuery);
             stmt.execute(recoveryQuery);
@@ -927,53 +956,6 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      */
     private boolean needsScanCursor(String cursor, boolean hasPriorOffset) {
         return "yes".equals(config.getInitialScanForSnapshotMode(hasPriorOffset)) && !isTimestampCursor(cursor);
-    }
-
-    /**
-     * Reads the current cluster timestamp on the connection that creates the changefeed. CockroachDB
-     * rejects a cursor that is ahead of the node that runs the statement by more than its clock offset
-     * tolerance, which a timestamp taken from the same session never is.
-     * <p>CockroachDB evaluates {@code cluster_logical_timestamp()} only in a SERIALIZABLE transaction,
-     * and the session can default to READ COMMITTED, so the query runs in a transaction of its own. The
-     * transaction is ended afterwards, so that the changefeed does not run in it.
-     */
-    private static String currentClusterTimestamp(Connection connection) throws SQLException {
-        // Without auto-commit the driver opens the transaction itself with the next statement.
-        final boolean autoCommit = connection.getAutoCommit();
-        try (Statement stmt = connection.createStatement()) {
-            stmt.execute(autoCommit ? "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE" : "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
-            String timestamp = null;
-            SQLException failure = null;
-            try (ResultSet rs = stmt.executeQuery(CLUSTER_TIMESTAMP_QUERY)) {
-                if (rs.next()) {
-                    timestamp = rs.getString(1);
-                }
-            }
-            catch (SQLException e) {
-                failure = e;
-            }
-            try {
-                if (autoCommit) {
-                    stmt.execute("ROLLBACK");
-                }
-                else {
-                    connection.rollback();
-                }
-            }
-            catch (SQLException e) {
-                if (failure == null) {
-                    throw e;
-                }
-                failure.addSuppressed(e);
-            }
-            if (failure != null) {
-                throw failure;
-            }
-            if (timestamp == null) {
-                throw new SQLException("CockroachDB returned no cluster timestamp");
-            }
-            return timestamp;
-        }
     }
 
     /** Remembers the cursor that the changefeed for the given tables was created with. */
@@ -1863,7 +1845,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
      */
     void createChangefeedWithInitialScan(List<TableId> tables, CockroachDBOffsetContext offsetContext) throws SQLException {
         try (Statement stmt = jobConnection().createStatement()) {
-            createScanningChangefeed(stmt, tables, currentClusterTimestamp(stmt.getConnection()));
+            createScanningChangefeed(stmt, tables, CockroachDBConnection.clusterTimestamp(stmt.getConnection()));
             LOGGER.info("Created changefeed for tables: {}", tables);
         }
         // Until the scan is through, the stored cursor stays behind it. The other tables can be ahead of the
@@ -2365,7 +2347,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     ResultSet executeSinklessChangefeed(Statement stmt, Connection connection, List<TableId> tables,
                                         String cursor, boolean hasPriorOffset)
             throws SQLException {
-        final String startCursor = needsScanCursor(cursor, hasPriorOffset) ? currentClusterTimestamp(connection) : cursor;
+        final String startCursor = needsScanCursor(cursor, hasPriorOffset) ? CockroachDBConnection.clusterTimestamp(connection) : cursor;
         String query = buildSinklessChangefeedQuery(tables, startCursor, hasPriorOffset);
         LOGGER.debug("Sinkless changefeed query: {}", query);
         try {
@@ -2380,7 +2362,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             logInvalidCursorRecovery(e);
             connection.rollback();
             initialScanInProgress = true;
-            final String recoveryCursor = needsScanCursor(null, false) ? currentClusterTimestamp(connection) : null;
+            final String recoveryCursor = needsScanCursor(null, false) ? CockroachDBConnection.clusterTimestamp(connection) : null;
             String recoveryQuery = buildSinklessChangefeedQuery(tables, recoveryCursor, false);
             LOGGER.debug("Invalid-cursor recovery sinkless query: {}", recoveryQuery);
             final ResultSet rs = stmt.executeQuery(recoveryQuery);
@@ -2670,7 +2652,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             JsonNode afterNode = payloadNode.path("after");
             JsonNode beforeNode = payloadNode.path("before");
 
-            io.debezium.relational.Table tableObj = schema.tableFor(table);
+            // Before the definition: one that is read in between is then no older than this says.
+            final CockroachDBSchema.DefinitionRead definitionRead = schema.definitionReadOf(table);
+            Table tableObj = schema.tableFor(table);
             if (tableObj == null) {
                 throw new IllegalStateException("No schema found for table " + table);
             }
@@ -2680,9 +2664,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // a null row image says nothing about the schema, so it must not be read as
             // "every column absent" and trigger a refresh per delete (debezium/dbz#2322).
             JsonNode dataNode = !afterNode.isMissingNode() && !afterNode.isNull() ? afterNode : beforeNode;
-            if (dataNode != null && !dataNode.isMissingNode() && !dataNode.isNull()
-                    && hasSchemaChanged(dataNode, tableObj, schema.virtualColumnsOf(table), Set.of())) {
-                tableObj = refreshTableSchema(table);
+            if (dataNode != null && !dataNode.isMissingNode() && !dataNode.isNull()) {
+                tableObj = definitionFor(table, tableObj, definitionRead, payloadNode, dataNode);
             }
 
             // The changefeed message key carries the primary key columns for every event,
@@ -3652,10 +3635,123 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     }
 
     /**
+     * Whether an event was written before the connector read the definition of its table, so that the
+     * definition is no older than the event.
+     * <p>The time of an event is the timestamp of the {@code updated} option, which every changefeed that the
+     * connector creates has: CockroachDB writes an event with the columns that the table has at that
+     * timestamp, also the rows that a column backfill emits. The MVCC timestamp is no such time, because a row
+     * that a backfill emits has the timestamp of its last change and the columns of the new table.
+     * <p>An event of a changefeed without the option has only the time at which the changefeed processed it,
+     * which is later than the change. It is the clock of another node than the one that answered the read, so
+     * such an event counts as older when it was processed {@link #PROCESSING_TIME_MARGIN_NANOS} before the read.
+     *
+     * @param payloadNode the payload of the event
+     * @param definitionReadAt the cluster timestamp from before the definition was read, or {@code null} when
+     *            it is not known
+     */
+    static boolean isOlderThanDefinition(JsonNode payloadNode, BigDecimal definitionReadAt) {
+        if (definitionReadAt == null) {
+            return false;
+        }
+        final JsonNode updated = payloadNode.path("source").path("ts_hlc");
+        if (!updated.isMissingNode() && !updated.isNull()) {
+            final BigDecimal timestamp = parseDecimalTimestamp(updated.asText());
+            return timestamp != null && timestamp.compareTo(definitionReadAt) <= 0;
+        }
+        final JsonNode processed = payloadNode.path("ts_ns");
+        if (!processed.isIntegralNumber() || !processed.canConvertToLong() || processed.longValue() < EARLIEST_PROCESSING_TIME_NANOS) {
+            return false;
+        }
+        return BigDecimal.valueOf(processed.longValue()).add(BigDecimal.valueOf(PROCESSING_TIME_MARGIN_NANOS)).compareTo(definitionReadAt) <= 0;
+    }
+
+    /**
+     * Returns the table definition to emit an event with: the one that the connector has, or the one that it
+     * reads because the event differs from it.
+     * <p>A read is several catalog queries, and no read explains an event that is older than the definition
+     * (see {@link #isOlderThanDefinition}): after a column was dropped, renamed, or added as {@code NOT NULL},
+     * the events from before that have the old fields. The connector emits such an event with the definition
+     * that it has, as it would with the one that it would read (debezium/dbz#3256).
+     * <p>That holds for {@link #DEFINITION_READ_INTERVAL_NANOS} after a read. Then the connector reads the
+     * definition again for such an event: a {@code DROP COLUMN} that fails or is cancelled gives the column
+     * back, and nothing in the older events says so.
+     * <p>An event that is not older than the definition is one that a read can explain, also when the last
+     * read did not: the node that answers a read can be behind the node that wrote the event, and then the
+     * read misses a column that was just added. The one field that no read explains in a newer event is the
+     * column of a {@code DROP COLUMN} that has not finished, which CockroachDB no longer lists and sends as
+     * {@code null} until the backfill of the statement has ended (see {@link #nullFieldsWithoutColumn}).
+     *
+     * @param read when the connector read {@code definition}, asked for before the definition
+     * @param dataNode the row image of the event
+     */
+    private Table definitionFor(TableId table, Table definition, CockroachDBSchema.DefinitionRead read, JsonNode payloadNode, JsonNode dataNode) {
+        final Difference difference = differenceFrom(dataNode, definition, schema.virtualColumnsOf(table), fieldsWithoutColumn.getOrDefault(table, Set.of()));
+        if (difference == null) {
+            return definition;
+        }
+        if (read != null && nanoTime() - read.nanoTime() < DEFINITION_READ_INTERVAL_NANOS && isOlderThanDefinition(payloadNode, read.clusterTime())) {
+            if (reportedDifferencesOfOlderEvents.add(table + ": " + difference)) {
+                LOGGER.info("An event of table {} that is older than the table definition differs from it: {}. Reading the "
+                        + "definition again does not explain such an event, so the connector reads it for them at most every {} "
+                        + "seconds. It emits the event with the definition that it has, without the fields that the table has no "
+                        + "column for.", table, difference, TimeUnit.NANOSECONDS.toSeconds(DEFINITION_READ_INTERVAL_NANOS));
+            }
+            return definition;
+        }
+        LOGGER.info("Schema change detected for table {}: {}", table, difference);
+        final Table refreshed = refreshTableSchema(table);
+        rememberFieldsWithoutColumn(table, refreshed, dataNode);
+        return refreshed;
+    }
+
+    /** The time for {@link #DEFINITION_READ_INTERVAL_NANOS}. A test sets it. */
+    long nanoTime() {
+        return System.nanoTime();
+    }
+
+    /**
+     * Returns the fields of a row image that are {@code null} and that the table has no column for. The
+     * connector calls this with the table definition that it has just read because of the event. Such a field
+     * is one that CockroachDB sends for a column that no catalog view lists, for example the column of an
+     * expression index with the changefeed option {@code virtual_columns = 'null'}. Reading the definition
+     * again for the next event would give the same answer.
+     */
+    static Set<String> nullFieldsWithoutColumn(JsonNode dataNode, Table table) {
+        final Set<String> fields = new LinkedHashSet<>();
+        final Iterator<Map.Entry<String, JsonNode>> entries = dataNode.fields();
+        while (entries.hasNext()) {
+            final Map.Entry<String, JsonNode> field = entries.next();
+            if (field.getValue().isNull() && table.columnWithName(field.getKey()) == null) {
+                fields.add(field.getKey());
+            }
+        }
+        return fields;
+    }
+
+    /**
+     * Remembers, after the table definition was read because of an event, the fields of the event that the
+     * definition does not explain (see {@link #nullFieldsWithoutColumn}).
+     */
+    private void rememberFieldsWithoutColumn(TableId tableId, Table table, JsonNode dataNode) {
+        if (table == null) {
+            return;
+        }
+        final Set<String> fields = nullFieldsWithoutColumn(dataNode, table);
+        fields.removeAll(schema.virtualColumnsOf(tableId));
+        for (String field : fields) {
+            if (fieldsWithoutColumn.computeIfAbsent(tableId, id -> ConcurrentHashMap.newKeySet()).add(field)) {
+                LOGGER.info("The events of table {} carry the field '{}' as null, and the table definition has no column of "
+                        + "that name. The connector leaves the field out, and it reads the table definition again when the "
+                        + "field has a value.", tableId, field);
+            }
+        }
+    }
+
+    /**
      * Refreshes the schema for a table by re-querying {@code information_schema}
      * through the persistent connection kept alive during streaming.
      */
-    io.debezium.relational.Table refreshTableSchema(TableId tableId) {
+    Table refreshTableSchema(TableId tableId) {
         try {
             return doRefreshTableSchema(tableId);
         }
@@ -3677,7 +3773,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         }
     }
 
-    io.debezium.relational.Table doRefreshTableSchema(TableId tableId) throws Exception {
+    Table doRefreshTableSchema(TableId tableId) throws Exception {
         if (schemaRefreshConnection == null) {
             throw new IllegalStateException("No connection available for schema refresh");
         }

@@ -118,6 +118,9 @@ public class CockroachDBConnection extends JdbcConnection {
     private static final String CHUNK_QUERY_SESSION = "SET TIME ZONE 'UTC'; SET intervalstyle = 'postgres'; SET null_ordered_last = false; "
             + "SET extra_float_digits = 3; SET bytea_output = 'hex'";
 
+    /** Reads the current timestamp of the cluster. */
+    private static final String CLUSTER_TIMESTAMP_QUERY = "SELECT cluster_logical_timestamp()::STRING";
+
     /** The type of a value that a chunk query returns in the form of a changefeed event. */
     private static final String CHANGEFEED_VALUE_TYPE = "jsonb";
 
@@ -477,6 +480,55 @@ public class CockroachDBConnection extends JdbcConnection {
         }
 
         return props;
+    }
+
+    /**
+     * Reads the current cluster timestamp on a connection. A statement that runs on the same connection
+     * afterwards has a later timestamp. The connector creates a changefeed with the timestamp as its cursor:
+     * CockroachDB rejects a cursor that is ahead of the node that runs the statement by more than its clock
+     * offset tolerance, which a timestamp taken from the same session never is. And a table definition that
+     * is read afterwards is no older than the timestamp.
+     * <p>CockroachDB evaluates {@code cluster_logical_timestamp()} only in a SERIALIZABLE transaction,
+     * and the session can default to READ COMMITTED, so the query runs in a transaction of its own. The
+     * transaction is ended afterwards, so that the next statement does not run in it.
+     */
+    public static String clusterTimestamp(Connection connection) throws SQLException {
+        // Without auto-commit the driver opens the transaction itself with the next statement.
+        final boolean autoCommit = connection.getAutoCommit();
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute(autoCommit ? "BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE" : "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+            String timestamp = null;
+            SQLException failure = null;
+            try (ResultSet rs = stmt.executeQuery(CLUSTER_TIMESTAMP_QUERY)) {
+                if (rs.next()) {
+                    timestamp = rs.getString(1);
+                }
+            }
+            catch (SQLException e) {
+                failure = e;
+            }
+            try {
+                if (autoCommit) {
+                    stmt.execute("ROLLBACK");
+                }
+                else {
+                    connection.rollback();
+                }
+            }
+            catch (SQLException e) {
+                if (failure == null) {
+                    throw e;
+                }
+                failure.addSuppressed(e);
+            }
+            if (failure != null) {
+                throw failure;
+            }
+            if (timestamp == null) {
+                throw new SQLException("CockroachDB returned no cluster timestamp");
+            }
+            return timestamp;
+        }
     }
 
     /**
