@@ -567,7 +567,8 @@ public class CockroachDBConnectionTest {
 
         final Object[] row = connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table));
 
-        assertThat(row).containsExactly("9000");
+        // The row has a place for every column of the table.
+        assertThat(row).containsExactly("9000", null, null, null);
     }
 
     @Test
@@ -577,7 +578,7 @@ public class CockroachDBConnectionTest {
         final ResultSet maximum = resultWith(new String[]{ "id", "text", "9000" });
 
         assertThat(connection.rowToArray(table, chunk, ColumnUtils.toArray(chunk, table))[0]).isInstanceOf(SnapshotKeyValue.class);
-        assertThat(connection.rowToArray(table, maximum, ColumnUtils.toArray(maximum, table))).containsExactly("9000");
+        assertThat(connection.rowToArray(table, maximum, ColumnUtils.toArray(maximum, table))[0]).isEqualTo("9000");
         assertThat(connection.rowToArray(table, chunk, ColumnUtils.toArray(chunk, table))[0]).isInstanceOf(SnapshotKeyValue.class);
     }
 
@@ -839,13 +840,151 @@ public class CockroachDBConnectionTest {
         final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
         final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
         final Table table = payments();
-        final SQLException failure = new SQLException("column \"note\" does not exist", "42703");
+        final SQLException failure = new SQLException("division by zero", "22012");
 
         final PreparedStatement statement = queries.readTableChunkStatement(context, table, queries.buildChunkQuery(context, table, Optional.empty()));
         when(prepared.get(0).executeQuery()).thenThrow(failure);
 
         assertThatThrownBy(statement::executeQuery).isSameAs(failure);
         assertThat(prepared).hasSize(1);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A column that a table loses while its incremental snapshot runs (debezium/dbz#3259).
+    // A chunk query names the columns of the table definition that the connector has.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void chunkQueryThatNamesAColumnThatTheTableHasLostRunsAgainWithoutIt() throws Exception {
+        final List<String> statements = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying,
+                connectionsToATableWithTheColumns(statements, prepared, "id", "paid_at", "amount"), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        context.nextChunkPosition(new Object[]{ "41" });
+        context.maximumKey(new Object[]{ "99" });
+        final Table table = payments();
+        final String sql = queries.buildChunkQuery(context, table, Optional.empty());
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, sql);
+        when(prepared.get(0).executeQuery()).thenThrow(new SQLException("ERROR: column \"note\" does not exist", "42703"));
+        final ResultSet rows = statement.executeQuery();
+
+        // The chunk query, the query for the columns that the table has, and the chunk query without the column.
+        assertThat(statements).hasSize(3);
+        assertThat(statements.get(0)).isEqualTo(sql).contains("\"note\"");
+        assertThat(statements.get(1)).contains("pg_attribute");
+        final Table withoutNote = table.edit().removeColumn("note").create();
+        assertThat(statements.get(2)).isEqualTo(queries.buildChunkQuery(context, withoutNote, Optional.empty())).doesNotContain("\"note\"");
+        verify(prepared.get(2)).setObject(1, "41", Types.OTHER);
+        verify(prepared.get(2)).setObject(2, "99", Types.OTHER);
+        assertThat(rows).isSameAs(prepared.get(2).executeQuery());
+        statement.close();
+        verify(prepared.get(2)).close();
+    }
+
+    @Test
+    public void chunkQueryThatFailsForAColumnThatTheTableNeverHadFailsTheChunk() throws Exception {
+        // The condition of the snapshot signal names a column that does not exist.
+        final List<String> statements = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying,
+                connectionsToATableWithTheColumns(statements, prepared, "id", "paid_at", "amount", "note"), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        final Table table = payments();
+        final SQLException failure = new SQLException("ERROR: column \"paid\" does not exist", "42703");
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, queries.buildChunkQuery(context, table, Optional.of("paid")));
+        when(prepared.get(0).executeQuery()).thenThrow(failure);
+
+        assertThatThrownBy(statement::executeQuery).isSameAs(failure);
+        assertThat(statements).hasSize(2);
+    }
+
+    @Test
+    public void chunkQueryThatNamesAKeyColumnThatTheTableHasLostFailsTheChunk() throws Exception {
+        final List<String> statements = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying,
+                connectionsToATableWithTheColumns(statements, prepared, "paid_at", "amount", "note"), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        final Table table = payments();
+        final SQLException failure = new SQLException("ERROR: column \"id\" does not exist", "42703");
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, queries.buildChunkQuery(context, table, Optional.empty()));
+        when(prepared.get(0).executeQuery()).thenThrow(failure);
+
+        assertThatThrownBy(statement::executeQuery).isSameAs(failure);
+        assertThat(statements).hasSize(2);
+    }
+
+    @Test
+    public void chunkQueryOfATableThatIsGoneFailsTheChunk() throws Exception {
+        final List<String> statements = new ArrayList<>();
+        final List<PreparedStatement> prepared = new ArrayList<>();
+        final CockroachDBConnectorConfig retrying = configThatRetriesAtOnce();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(retrying, connectionsToATableWithTheColumns(statements, prepared), true);
+        final ChunkQueryBuilder<TableId> queries = snapshot.chunkQueryBuilder(retrying);
+        final IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+        final Table table = payments();
+        final SQLException failure = new SQLException("ERROR: column \"note\" does not exist", "42703");
+
+        final PreparedStatement statement = queries.readTableChunkStatement(context, table, queries.buildChunkQuery(context, table, Optional.empty()));
+        when(prepared.get(0).executeQuery()).thenThrow(failure);
+
+        assertThatThrownBy(statement::executeQuery).isSameAs(failure);
+        assertThat(statements).hasSize(2);
+    }
+
+    @Test
+    public void rowOfAChunkQueryWithoutTheLastColumnOfTheTableHasAPlaceForIt() throws Exception {
+        // The chunk query left out the column note, which the table has lost.
+        final Table table = payments();
+        final ResultSet rs = resultWith(
+                new String[]{ "id", "jsonb", "7" },
+                new String[]{ "paid_at", "jsonb", "\"2026-06-08T09:01:45.883123Z\"" },
+                new String[]{ "amount", "jsonb", "1.50" },
+                new String[]{ "id", "text", "7" });
+
+        final Object[] row = connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table));
+
+        assertThat(row).hasSize(4);
+        assertThat(row[2]).isEqualTo("1.50");
+        assertThat(row[3]).isNull();
+    }
+
+    /**
+     * Connections that record the text of the statements that they prepare, and that answer the query for the
+     * columns of a table with the given names.
+     */
+    private static JdbcConnection.ConnectionFactory connectionsToATableWithTheColumns(List<String> statements, List<PreparedStatement> prepared,
+                                                                                      String... columns) {
+        return jdbcConfig -> {
+            final Connection jdbcConnection = mock(Connection.class);
+            when(jdbcConnection.createStatement()).thenReturn(mock(Statement.class));
+            when(jdbcConnection.getAutoCommit()).thenReturn(true);
+            when(jdbcConnection.prepareStatement(any(String.class))).thenAnswer(invocation -> {
+                final String sql = invocation.getArgument(0);
+                final PreparedStatement preparedStatement = mock(PreparedStatement.class);
+                final ResultSet result = mock(ResultSet.class);
+                if (sql.contains("pg_attribute")) {
+                    final AtomicInteger row = new AtomicInteger(-1);
+                    when(result.next()).thenAnswer(next -> row.incrementAndGet() < columns.length);
+                    when(result.getString(1)).thenAnswer(name -> columns[row.get()]);
+                }
+                when(preparedStatement.executeQuery()).thenReturn(result);
+                statements.add(sql);
+                prepared.add(preparedStatement);
+                return preparedStatement;
+            });
+            return jdbcConnection;
+        };
     }
 
     private static CockroachDBConnectorConfig configThatRetriesAtOnce() {

@@ -23,6 +23,8 @@ import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.signal.SignalPayload;
 import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
+import io.debezium.pipeline.source.snapshot.incremental.DataCollection;
+import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSnapshotChangeEventSource;
 import io.debezium.pipeline.source.spi.DataChangeEventListener;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
@@ -32,6 +34,7 @@ import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.DatabaseSchema;
+import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.util.Clock;
 
 /**
@@ -50,6 +53,12 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
     private final CockroachDBConnection cockroachDBConnection;
     private final CockroachDBSchema cockroachDBSchema;
     private final Set<TableId> capturedTables;
+
+    /**
+     * Where the chunk starts whose rows the snapshot holds: the last row of the chunk before it, or
+     * {@code null} for the first chunk of a table.
+     */
+    private Object[] startOfHeldChunk;
 
     public CockroachDBSignalBasedIncrementalSnapshotChangeEventSource(
                                                                       RelationalDatabaseConnectorConfig config,
@@ -146,11 +155,17 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
      * <p>So the window is open from the read of the chunk. A change that the chunk query has seen drops its
      * row then as well, which loses nothing: the change has the values of the row, and every later change
      * follows it.
+     * <p>The read also keeps where the chunk started, which is from where the snapshot reads the chunk again
+     * when the definition of the table changes (see {@link #processSchemaChange}).
      */
     @Override
     protected void readChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
+        final DataCollection<TableId> table = context != null ? context.currentDataCollectionId() : null;
+        final Object[] end = context != null ? context.chunkEndPosititon() : null;
         readRowsOfChunk(partition, offsetContext);
         if (context != null && !window.isEmpty()) {
+            // A read that finds no more rows of a table goes on to the first chunk of the next table.
+            startOfHeldChunk = context.currentDataCollectionId() == table ? end : null;
             context.openWindow(context.currentChunkId());
         }
     }
@@ -158,6 +173,37 @@ public class CockroachDBSignalBasedIncrementalSnapshotChangeEventSource
     /** Reads a chunk as the incremental snapshot of every connector does. */
     void readRowsOfChunk(CockroachDBPartition partition, OffsetContext offsetContext) throws InterruptedException {
         super.readChunk(partition, offsetContext);
+    }
+
+    /**
+     * The connector has read another definition of a table (see
+     * {@link CockroachDBStreamingChangeEventSource}). The rows that the snapshot of that table has read and not
+     * emitted yet have their values in the places of the columns that the table had before, so the snapshot
+     * drops them and reads the chunk again, from where that chunk started, with the definition that the table
+     * has now. The signals of the chunk that it drops are for a window that no longer exists and are ignored
+     * when they arrive.
+     * <p>The rows are dropped also when the window of the chunk is not open yet: the connector learns of a
+     * column change from an event of the table, which can be one from before the signal that opens the window,
+     * and the rows are in the places of the old columns in either case.
+     */
+    @Override
+    @SuppressWarnings("unchecked")
+    public void processSchemaChange(CockroachDBPartition partition, OffsetContext offsetContext, DataCollectionId dataCollectionId)
+            throws InterruptedException {
+        context = (IncrementalSnapshotContext<TableId>) offsetContext.getIncrementalSnapshotContext();
+        if (dataCollectionId == null || context == null || !context.snapshotRunning() || context.currentDataCollectionId() == null
+                || !dataCollectionId.equals(context.currentDataCollectionId().getId()) || window.isEmpty()) {
+            return;
+        }
+        LOGGER.info("The definition of table {} has changed while its incremental snapshot runs. The snapshot reads the chunk "
+                + "again whose {} row(s) it has not emitted yet.", dataCollectionId, window.size());
+        final Object[] start = startOfHeldChunk;
+        window.clear();
+        // This closes the window. It also goes back to the last row that the snapshot has emitted since the
+        // connector started, which is no row after a restart, and that would read the table from its first row.
+        context.revertChunk();
+        context.nextChunkPosition(start);
+        readChunk(partition, offsetContext);
     }
 
     @Override

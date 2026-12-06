@@ -7,7 +7,10 @@ package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -21,11 +24,13 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.InOrder;
 
 import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.connector.cockroachdb.CockroachDBSchema.DefinitionRead;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotChangeEventSource;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableEditor;
@@ -263,6 +268,55 @@ class CockroachDBDefinitionReadTest {
         process("{\"after\":null,\"op\":\"d\",\"source\":{\"ts_hlc\":\"" + (READ + 1) + ".0000000000\"},\"ts_ns\":" + (READ + 1) + "}");
 
         assertThat(reads.get()).isZero();
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // An incremental snapshot of the table (debezium/dbz#3259): the rows that it has read
+    // and not emitted yet have the columns of the definition that the connector had before.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void tellsTheIncrementalSnapshotThatTheDefinitionOfATableHasChanged() throws Exception {
+        final IncrementalSnapshotChangeEventSource<CockroachDBPartition, TableId> snapshot = mock(IncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+        nextDefinition.set(orders("id", "name", "email"));
+
+        process(updated(READ + 1, "{\"id\":1,\"name\":\"a\",\"email\":\"a@b.c\"}"));
+        process(updated(READ + 2, "{\"id\":1,\"name\":\"b\",\"email\":\"b@b.c\"}"));
+
+        // Once, and before the event that has the new column is emitted.
+        final InOrder order = inOrder(snapshot, dispatcher);
+        order.verify(snapshot).processSchemaChange(any(), any(), eq(ORDERS));
+        order.verify(dispatcher, times(2)).dispatchDataChangeEvent(any(), any(), any());
+        verify(snapshot, times(1)).processSchemaChange(any(), any(), any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotTellTheIncrementalSnapshotAboutAReadThatFindsTheSameDefinition() throws Exception {
+        final IncrementalSnapshotChangeEventSource<CockroachDBPartition, TableId> snapshot = mock(IncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+
+        // DROP COLUMN x runs: CockroachDB lists the column no longer and sends it as null.
+        process(updated(READ + 1, "{\"id\":1,\"name\":\"a\",\"x\":null}"));
+
+        assertThat(reads.get()).isEqualTo(1);
+        verify(snapshot, never()).processSchemaChange(any(), any(), any());
+        verifyEveryEventWasEmitted();
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotTellTheIncrementalSnapshotAboutAnEventThatItEmitsWithTheDefinitionThatItHas() throws Exception {
+        final IncrementalSnapshotChangeEventSource<CockroachDBPartition, TableId> snapshot = mock(IncrementalSnapshotChangeEventSource.class);
+        when(dispatcher.getIncrementalSnapshotChangeEventSource()).thenReturn(snapshot);
+
+        process(updated(READ - 5, "{\"id\":1,\"name\":\"a\",\"x\":\"old\"}"));
+        process(updated(READ + 1, "{\"id\":1,\"name\":\"b\"}"));
+
+        assertThat(reads.get()).isZero();
+        verify(snapshot, never()).processSchemaChange(any(), any(), any());
     }
 
     private CockroachDBStreamingChangeEventSource sourceThatReadsWithoutATime(DefinitionRead unknown) {
