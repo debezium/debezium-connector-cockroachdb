@@ -5,21 +5,41 @@
  */
 package io.debezium.connector.cockroachdb.connection;
 
+import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import io.debezium.connector.cockroachdb.CockroachDBChangeRecordEmitter;
 import io.debezium.connector.cockroachdb.CockroachDBConnectorConfig;
+import io.debezium.connector.cockroachdb.SnapshotKeyValue;
+import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.pipeline.source.snapshot.incremental.ChunkQueryBuilder;
+import io.debezium.relational.Column;
+import io.debezium.relational.RelationalDatabaseConnectorConfig;
+import io.debezium.relational.Table;
 import io.debezium.relational.Tables;
 import io.debezium.relational.Tables.ColumnNameFilter;
 import io.debezium.relational.Tables.TableFilter;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.util.ColumnUtils;
 
 /**
  * Manages JDBC connections to CockroachDB extending Debezium's {@link JdbcConnection}.
@@ -49,7 +69,38 @@ public class CockroachDBConnection extends JdbcConnection {
             + "which the PostgreSQL JDBC driver uses to look up tables and columns by name. "
             + "Upgrade CockroachDB to a release that accepts the operator. CockroachDB reports: ";
 
+    /**
+     * The settings of the session in which the chunk queries of an incremental snapshot run. A session starts
+     * with the time zone of the JVM, which the driver sets, and with the defaults of the role and the
+     * database, and the statements of {@code database.initial.statements} can change every setting.
+     * <ul>
+     * <li>{@code to_json} writes a {@code TIMESTAMPTZ} in the time zone of the session and an {@code INTERVAL}
+     * in its interval style, and a changefeed writes them in UTC and in the style {@code postgres}.</li>
+     * <li>The order of {@code NULL} is the one that {@link #nullsSortLast()} reports.</li>
+     * <li>The text of a {@code FLOAT} that bounds a chunk has every digit of the value only when
+     * {@code extra_float_digits} is positive. Otherwise CockroachDB rounds the text to 15 digits, or 6 for a
+     * {@code FLOAT4}, and reads it as another value.</li>
+     * <li>The text of a {@code BYTES} value that bounds a chunk follows {@code bytea_output}. CockroachDB reads
+     * the text of the modes {@code hex} and {@code escape} as the same value, and the text of the mode
+     * {@code base64} as another one.</li>
+     * </ul>
+     */
+    private static final String CHUNK_QUERY_SESSION = "SET TIME ZONE 'UTC'; SET intervalstyle = 'postgres'; SET null_ordered_last = false; "
+            + "SET extra_float_digits = 3; SET bytea_output = 'hex'";
+
+    /** The type of a value that a chunk query returns in the form of a changefeed event. */
+    private static final String CHANGEFEED_VALUE_TYPE = "jsonb";
+
+    /** Reads a value as the connector reads a changefeed event. */
+    private static final ObjectMapper CHANGEFEED_VALUES = ChangefeedJsonMapper.create();
+
     private final CockroachDBConnectorConfig connectorConfig;
+
+    /** Whether this connection runs the queries of an incremental snapshot. */
+    private final boolean chunkQueries;
+
+    /** Which columns of the result that is being read have the form of a changefeed event. */
+    private ResultForm resultForm;
 
     /**
      * Creates a CockroachDB-specific connection factory that handles SSL configuration,
@@ -97,14 +148,136 @@ public class CockroachDBConnection extends JdbcConnection {
     }
 
     public CockroachDBConnection(CockroachDBConnectorConfig config) {
-        super(config.getJdbcConfig(), createConnectionFactory(config), "\"", "\"");
+        this(config, createConnectionFactory(config), false);
+    }
+
+    CockroachDBConnection(CockroachDBConnectorConfig config, ConnectionFactory connectionFactory, boolean chunkQueries) {
+        super(config.getJdbcConfig(), connectionFactory, "\"", "\"");
         this.connectorConfig = config;
+        this.chunkQueries = chunkQueries;
+    }
+
+    /**
+     * Creates the connection that runs the queries of an incremental snapshot. Its chunk queries return the
+     * values in the form of a changefeed event, which depends on settings of the session, so every session of
+     * this connection has those settings. An additional condition of the snapshot is part of a chunk query,
+     * so CockroachDB evaluates it with these settings.
+     */
+    public static CockroachDBConnection forChunkQueries(CockroachDBConnectorConfig config) {
+        return new CockroachDBConnection(config, createConnectionFactory(config), true);
     }
 
     @Override
     public Optional<Boolean> nullsSortLast() {
         // CockroachDB (PostgreSQL-compatible): NULLs sort last in ASC order
         return Optional.of(true);
+    }
+
+    /**
+     * Opens a new connection when there is none, or when the driver has closed the one that there was, which
+     * it does after an I/O error. The statements that this object keeps prepared belong to the closed
+     * connection and fail from then on, so they are released first. The connection for chunk queries sets its
+     * session after the statements of {@code database.initial.statements}, and a connection on which that
+     * fails is closed: without the settings a chunk query returns other values.
+     */
+    @Override
+    public synchronized Connection connection(boolean executeOnConnect) throws SQLException {
+        if (isConnected()) {
+            return super.connection(executeOnConnect);
+        }
+        close();
+        if (!chunkQueries) {
+            return super.connection(executeOnConnect);
+        }
+        try {
+            final Connection connection = super.connection(executeOnConnect);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(CHUNK_QUERY_SESSION);
+            }
+            return connection;
+        }
+        catch (SQLException | RuntimeException e) {
+            try {
+                close();
+            }
+            catch (SQLException | RuntimeException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * Puts a row of a chunk query together. Such a query returns a column in the form of a changefeed event,
+     * which is the JSON type, and the columns that bound the chunks a second time as text (see
+     * {@link CockroachDBChunkQueryBuilder}). The values of the row are the ones that the connector reads from
+     * a changefeed event of the same row, so both give the same record. A column that bounds the chunks has
+     * both forms as a {@link SnapshotKeyValue}: the record has its value, and the next chunk query its text.
+     */
+    @Override
+    public Object[] rowToArray(Table table, ResultSet rs, ColumnUtils.ColumnArray columnArray) throws SQLException {
+        final Column[] columns = columnArray.getColumns();
+        final boolean[] changefeedValue = changefeedValues(rs, columnArray);
+        final Object[] row = new Object[columnArray.getGreatestColumnPosition()];
+        final ObjectNode image = CHANGEFEED_VALUES.createObjectNode();
+        final List<Column> imageColumns = new ArrayList<>(columns.length);
+        for (int i = 0; i < columns.length; i++) {
+            if (!changefeedValue[i]) {
+                row[columns[i].position() - 1] = getColumnValue(rs, i + 1, columns[i], table);
+                continue;
+            }
+            final String json = rs.getString(i + 1);
+            if (json != null) {
+                try {
+                    image.set(columns[i].name(), CHANGEFEED_VALUES.readTree(json));
+                }
+                catch (IOException e) {
+                    throw new SQLException("Cannot read the value of column '" + columns[i].name() + "' of table " + table.id()
+                            + ", which the chunk query returned as JSON", e);
+                }
+            }
+            imageColumns.add(columns[i]);
+        }
+        final Object[] values = CockroachDBChangeRecordEmitter.extractColumnValues(image, imageColumns);
+        for (int i = 0; i < values.length; i++) {
+            final int index = imageColumns.get(i).position() - 1;
+            final Object bound = row[index];
+            row[index] = bound == null ? values[i] : new SnapshotKeyValue(values[i], bound);
+        }
+        return row;
+    }
+
+    private boolean[] changefeedValues(ResultSet rs, ColumnUtils.ColumnArray columnArray) throws SQLException {
+        ResultForm form = resultForm;
+        // The rows of one result come with the same column array.
+        if (form == null || form.columnArray != columnArray) {
+            final ResultSetMetaData metaData = rs.getMetaData();
+            final boolean[] changefeedValue = new boolean[metaData.getColumnCount()];
+            for (int i = 0; i < changefeedValue.length; i++) {
+                changefeedValue[i] = CHANGEFEED_VALUE_TYPE.equalsIgnoreCase(metaData.getColumnTypeName(i + 1));
+            }
+            form = new ResultForm(columnArray, changefeedValue);
+            resultForm = form;
+        }
+        return form.changefeedValue;
+    }
+
+    /**
+     * Binds a bound of a chunk. The chunk queries return the bounds as text, and CockroachDB reads a parameter
+     * without a type as the type of the column that the query compares it with. A text that is bound as a
+     * string is a {@code VARCHAR}, which CockroachDB does not compare with a column of an enumerated type such
+     * as the region of a {@code REGIONAL BY ROW} table, nor with a collated string. A value of another class
+     * is the position that an earlier version of the connector stored for a snapshot that is still running,
+     * and is bound as before.
+     */
+    @Override
+    public void setQueryColumnValue(PreparedStatement statement, Column column, int pos, Object value) throws SQLException {
+        if (value instanceof String) {
+            statement.setObject(pos, value, Types.OTHER);
+        }
+        else {
+            super.setQueryColumnValue(statement, column, pos, value);
+        }
     }
 
     /**
@@ -241,6 +414,15 @@ public class CockroachDBConnection extends JdbcConnection {
     }
 
     /**
+     * The chunk queries of an incremental snapshot name the columns that they read. See
+     * {@link CockroachDBChunkQueryBuilder}.
+     */
+    @Override
+    public <T extends DataCollectionId> ChunkQueryBuilder<T> chunkQueryBuilder(RelationalDatabaseConnectorConfig connectorConfig) {
+        return new CockroachDBChunkQueryBuilder<>(connectorConfig, this);
+    }
+
+    /**
      * Says why a lookup of a table or its columns failed when CockroachDB does not accept the operator that the
      * PostgreSQL JDBC driver writes into its catalog queries for a name. The driver does that since version
      * 42.7.15, and CockroachDB releases that do not know the operator answer with a syntax error. The
@@ -296,5 +478,17 @@ public class CockroachDBConnection extends JdbcConnection {
                 || DEADLOCK_DETECTED.equals(sqlState)
                 || ADMIN_SHUTDOWN.equals(sqlState)
                 || sqlState.startsWith(CONNECTION_EXCEPTION_CLASS_PREFIX);
+    }
+
+    /** The columns of a result, and which of them have the form of a changefeed event. */
+    private static final class ResultForm {
+
+        private final ColumnUtils.ColumnArray columnArray;
+        private final boolean[] changefeedValue;
+
+        private ResultForm(ColumnUtils.ColumnArray columnArray, boolean[] changefeedValue) {
+            this.columnArray = columnArray;
+            this.changefeedValue = changefeedValue;
+        }
     }
 }

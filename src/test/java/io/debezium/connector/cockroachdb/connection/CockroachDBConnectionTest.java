@@ -9,13 +9,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
 import static org.mockito.Mockito.when;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
@@ -23,8 +32,17 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.Configuration;
+import io.debezium.connector.cockroachdb.CockroachDBChangeRecordEmitter;
 import io.debezium.connector.cockroachdb.CockroachDBConnectorConfig;
+import io.debezium.connector.cockroachdb.SnapshotKeyValue;
+import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
+import io.debezium.data.ValueWrapper;
+import io.debezium.jdbc.JdbcConnection;
+import io.debezium.relational.Column;
+import io.debezium.relational.Table;
+import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
+import io.debezium.util.ColumnUtils;
 
 /**
  * Tests for CockroachDB connection handling.
@@ -32,6 +50,9 @@ import io.debezium.relational.Tables;
  * @author Virag Tripathi
  */
 public class CockroachDBConnectionTest {
+
+    private static final String CHUNK_QUERY_SESSION = "SET TIME ZONE 'UTC'; SET intervalstyle = 'postgres'; SET null_ordered_last = false; "
+            + "SET extra_float_digits = 3; SET bytea_output = 'hex'";
 
     private CockroachDBConnection connection;
     private CockroachDBConnectorConfig config;
@@ -403,6 +424,266 @@ public class CockroachDBConnectionTest {
         final CockroachDBConnection lookup = connectionWhoseLookupOfTablesFailsWith(failure);
 
         assertThatThrownBy(() -> lookup.readSchema(new Tables(), null, "public", null, null, true)).isSameAs(failure);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Rows of an incremental snapshot (debezium/dbz#3243): a chunk query returns a
+    // column as JSON, which is the form of a changefeed event, and the columns that bound the
+    // chunks a second time as text.
+    // ---------------------------------------------------------------------------------------
+
+    private static Table payments() {
+        return Table.editor()
+                .tableId(new TableId("testdb", "public", "payments"))
+                .addColumn(Column.editor().name("id").type("INT8").jdbcType(Types.BIGINT).optional(false).create())
+                .addColumn(Column.editor().name("paid_at").type("TIMESTAMPTZ").jdbcType(Types.TIMESTAMP_WITH_TIMEZONE).optional(true).create())
+                .addColumn(Column.editor().name("amount").type("DECIMAL").jdbcType(Types.NUMERIC).optional(true).create())
+                .addColumn(Column.editor().name("note").type("STRING").jdbcType(Types.VARCHAR).optional(true).create())
+                .setPrimaryKeyNames("id")
+                .create();
+    }
+
+    /** A result with one row. Each column has a name, the name of its type, and its value. */
+    private static ResultSet resultWith(String[]... columns) throws SQLException {
+        final ResultSetMetaData metaData = mock(ResultSetMetaData.class);
+        final ResultSet rs = mock(ResultSet.class);
+        when(rs.getMetaData()).thenReturn(metaData);
+        when(metaData.getColumnCount()).thenReturn(columns.length);
+        for (int i = 0; i < columns.length; i++) {
+            when(metaData.getColumnName(i + 1)).thenReturn(columns[i][0]);
+            when(metaData.getColumnTypeName(i + 1)).thenReturn(columns[i][1]);
+            when(rs.getString(i + 1)).thenReturn(columns[i][2]);
+            when(rs.getObject(i + 1)).thenReturn(columns[i][2]);
+        }
+        return rs;
+    }
+
+    @Test
+    public void rowOfAChunkHasTheValuesOfAChangefeedEvent() throws Exception {
+        final Table table = payments();
+        final ResultSet rs = resultWith(
+                new String[]{ "id", "jsonb", "7" },
+                new String[]{ "paid_at", "jsonb", "\"2026-06-08T09:01:45.883123Z\"" },
+                new String[]{ "amount", "jsonb", "1.50" },
+                new String[]{ "note", "jsonb", null },
+                new String[]{ "id", "text", "7" });
+        final ColumnUtils.ColumnArray columnsOfResult = ColumnUtils.toArray(rs, table);
+
+        final Object[] row = connection.rowToArray(table, rs, columnsOfResult);
+
+        final Object[] event = CockroachDBChangeRecordEmitter.extractColumnValues(
+                ChangefeedJsonMapper.create().readTree("{\"id\": 7, \"paid_at\": \"2026-06-08T09:01:45.883123Z\", \"amount\": 1.50, \"note\": null}"),
+                table.columns());
+        assertThat(row).hasSize(4);
+        assertThat(row[0]).isInstanceOf(SnapshotKeyValue.class);
+        assertThat(((SnapshotKeyValue) row[0]).changefeedValue()).isEqualTo(event[0]).isEqualTo(7L);
+        assertThat(row[1]).isEqualTo(event[1]).isNotNull();
+        assertThat(row[2]).isEqualTo(event[2]).isEqualTo("1.50");
+        assertThat(row[3]).isNull();
+        // The next row of the same result.
+        assertThat(connection.rowToArray(table, rs, columnsOfResult)).usingRecursiveComparison().isEqualTo(row);
+    }
+
+    @Test
+    public void columnThatBoundsTheChunksHasItsTextForTheNextChunkQuery() throws Exception {
+        final Table table = payments();
+        final ResultSet rs = resultWith(
+                new String[]{ "id", "jsonb", "7" },
+                new String[]{ "paid_at", "jsonb", "\"2026-06-08T09:01:45.883123Z\"" },
+                new String[]{ "id", "text", "7" });
+
+        final Object[] row = connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table));
+
+        // The incremental snapshot takes the bound of the next chunk from the wrapped value.
+        assertThat(row[0]).isInstanceOf(ValueWrapper.class);
+        assertThat(((ValueWrapper<?>) row[0]).getWrappedValue()).isEqualTo("7");
+        assertThat(row[1]).isNotNull().isNotInstanceOf(ValueWrapper.class);
+    }
+
+    @Test
+    public void columnThatBoundsTheChunksAndIsNullStaysNull() throws Exception {
+        final Table table = payments();
+        final ResultSet rs = resultWith(
+                new String[]{ "id", "jsonb", "7" },
+                new String[]{ "note", "jsonb", null },
+                new String[]{ "note", "text", null });
+
+        final Object[] row = connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table));
+
+        assertThat(row[0]).isEqualTo(7L);
+        assertThat(row[3]).isNull();
+    }
+
+    @Test
+    public void rowOfTheMaximumKeyQueryHasTheBoundsAsText() throws Exception {
+        final Table table = payments();
+        final ResultSet rs = resultWith(new String[]{ "id", "text", "9000" });
+
+        final Object[] row = connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table));
+
+        assertThat(row).containsExactly("9000");
+    }
+
+    @Test
+    public void rowsOfTheNextResultAreReadByTheColumnsOfThatResult() throws Exception {
+        final Table table = payments();
+        final ResultSet chunk = resultWith(new String[]{ "id", "jsonb", "7" }, new String[]{ "id", "text", "7" });
+        final ResultSet maximum = resultWith(new String[]{ "id", "text", "9000" });
+
+        assertThat(connection.rowToArray(table, chunk, ColumnUtils.toArray(chunk, table))[0]).isInstanceOf(SnapshotKeyValue.class);
+        assertThat(connection.rowToArray(table, maximum, ColumnUtils.toArray(maximum, table))).containsExactly("9000");
+        assertThat(connection.rowToArray(table, chunk, ColumnUtils.toArray(chunk, table))[0]).isInstanceOf(SnapshotKeyValue.class);
+    }
+
+    @Test
+    public void valueThatIsNotJsonFailsTheRead() throws Exception {
+        final Table table = payments();
+        final ResultSet rs = resultWith(new String[]{ "id", "jsonb", "{not json" });
+
+        assertThatThrownBy(() -> connection.rowToArray(table, rs, ColumnUtils.toArray(rs, table)))
+                .isInstanceOf(SQLException.class)
+                .hasMessageContaining("column 'id'")
+                .hasMessageContaining("testdb.public.payments");
+    }
+
+    @Test
+    public void textOfABoundIsBoundWithoutAType() throws Exception {
+        // As a string it would be a VARCHAR, which CockroachDB does not compare with an enumerated type.
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final Column region = Column.editor().name("crdb_region").type("crdb_internal_region").jdbcType(Types.VARCHAR).create();
+
+        connection.setQueryColumnValue(statement, region, 3, "us-east1");
+
+        verify(statement).setObject(3, "us-east1", Types.OTHER);
+        verifyNoMoreInteractions(statement);
+    }
+
+    @Test
+    public void positionOfAnEarlierVersionIsBoundAsBefore() throws Exception {
+        final PreparedStatement statement = mock(PreparedStatement.class);
+        final Column id = payments().columnWithName("id");
+
+        connection.setQueryColumnValue(statement, id, 1, 42L);
+
+        verify(statement).setObject(1, 42L);
+        verifyNoMoreInteractions(statement);
+    }
+
+    @Test
+    public void chunkQueriesRunInTheSessionOfAChangefeedValue() throws Exception {
+        // The statements of database.initial.statements run first, so that they cannot change the settings.
+        final List<List<String>> sessions = new ArrayList<>();
+        final CockroachDBConnection chunkQueries = new CockroachDBConnection(configWithInitialStatements(),
+                connectionsThatRecord(sessions, new ArrayList<>(), new ArrayList<>()), true);
+
+        chunkQueries.connection();
+        chunkQueries.connection();
+
+        assertThat(sessions).containsExactly(List.of("SET TIME ZONE 'Asia/Kolkata'", "SET bytea_output = 'base64'", CHUNK_QUERY_SESSION));
+    }
+
+    @Test
+    public void connectionThatReplacesALostOneRunsChunkQueriesInTheSameSession() throws Exception {
+        final List<List<String>> sessions = new ArrayList<>();
+        final List<Connection> connections = new ArrayList<>();
+        final CockroachDBConnection chunkQueries = new CockroachDBConnection(configWithInitialStatements(),
+                connectionsThatRecord(sessions, connections, new ArrayList<>()), true);
+        chunkQueries.connection();
+
+        // The driver closes a connection that failed.
+        when(connections.get(0).isClosed()).thenReturn(true);
+
+        assertThat(chunkQueries.connection()).isSameAs(connections.get(1));
+        assertThat(sessions).hasSize(2);
+        assertThat(sessions.get(1)).containsExactly("SET TIME ZONE 'Asia/Kolkata'", "SET bytea_output = 'base64'", CHUNK_QUERY_SESSION);
+    }
+
+    @Test
+    public void connectionForOtherQueriesKeepsTheSessionOfTheInitialStatements() throws Exception {
+        final List<List<String>> sessions = new ArrayList<>();
+        final CockroachDBConnection other = new CockroachDBConnection(configWithInitialStatements(),
+                connectionsThatRecord(sessions, new ArrayList<>(), new ArrayList<>()), false);
+
+        other.connection();
+
+        assertThat(sessions).containsExactly(List.of("SET TIME ZONE 'Asia/Kolkata'", "SET bytea_output = 'base64'"));
+    }
+
+    @Test
+    public void connectionThatCannotSetTheSessionOfChunkQueriesIsNotUsed() throws Exception {
+        final List<List<String>> sessions = new ArrayList<>();
+        final List<Connection> connections = new ArrayList<>();
+        final JdbcConnection.ConnectionFactory recording = connectionsThatRecord(sessions, connections, new ArrayList<>());
+        final SQLException failure = new SQLException("unrecognized configuration parameter", "42704");
+        final CockroachDBConnection chunkQueries = new CockroachDBConnection(configWithInitialStatements(), jdbcConfig -> {
+            final Connection jdbcConnection = recording.connect(jdbcConfig);
+            if (connections.size() == 1) {
+                final Statement failing = mock(Statement.class);
+                when(failing.execute(CHUNK_QUERY_SESSION)).thenThrow(failure);
+                when(jdbcConnection.createStatement()).thenReturn(failing);
+            }
+            return jdbcConnection;
+        }, true);
+
+        assertThatThrownBy(chunkQueries::connection).isSameAs(failure);
+
+        // Without the settings a chunk query returns other values, so the next query gets a new connection.
+        verify(connections.get(0)).close();
+        assertThat(chunkQueries.connection()).isSameAs(connections.get(1));
+        assertThat(sessions.get(1)).containsExactly("SET TIME ZONE 'Asia/Kolkata'", "SET bytea_output = 'base64'", CHUNK_QUERY_SESSION);
+    }
+
+    private static CockroachDBConnectorConfig configThatRetriesAtOnce() {
+        final Map<String, String> props = new HashMap<>();
+        props.put("database.hostname", "localhost");
+        props.put("database.port", "26257");
+        props.put("database.user", "root");
+        props.put("database.password", "");
+        props.put("database.dbname", "testdb");
+        props.put("topic.prefix", "test");
+        props.put("connection.retry.delay.ms", "1");
+        return new CockroachDBConnectorConfig(Configuration.from(props));
+    }
+
+    private static CockroachDBConnectorConfig configWithInitialStatements() {
+        final Map<String, String> props = new HashMap<>();
+        props.put("database.hostname", "localhost");
+        props.put("database.port", "26257");
+        props.put("database.user", "root");
+        props.put("database.password", "");
+        props.put("database.dbname", "testdb");
+        props.put("topic.prefix", "test");
+        props.put("database.initial.statements", "SET TIME ZONE 'Asia/Kolkata'; SET bytea_output = 'base64'");
+        return new CockroachDBConnectorConfig(Configuration.from(props));
+    }
+
+    /**
+     * Connections that record the statements that they run, one list for every connection, and the statements
+     * that they prepare.
+     */
+    private static JdbcConnection.ConnectionFactory connectionsThatRecord(List<List<String>> sessions, List<Connection> connections,
+                                                                          List<PreparedStatement> prepared) {
+        return jdbcConfig -> {
+            final List<String> statements = new ArrayList<>();
+            final Statement statement = mock(Statement.class);
+            when(statement.execute(any(String.class))).thenAnswer(invocation -> {
+                statements.add(invocation.getArgument(0));
+                return false;
+            });
+            final Connection jdbcConnection = mock(Connection.class);
+            when(jdbcConnection.createStatement()).thenReturn(statement);
+            when(jdbcConnection.getAutoCommit()).thenReturn(true);
+            when(jdbcConnection.prepareStatement(any(String.class))).thenAnswer(invocation -> {
+                final PreparedStatement preparedStatement = mock(PreparedStatement.class);
+                final ResultSet result = mock(ResultSet.class);
+                when(preparedStatement.executeQuery()).thenReturn(result);
+                prepared.add(preparedStatement);
+                return preparedStatement;
+            });
+            sessions.add(statements);
+            connections.add(jdbcConnection);
+            return jdbcConnection;
+        };
     }
 
     private CockroachDBConnection connectionWhoseLookupOfTablesFailsWith(SQLException failure) throws SQLException {
