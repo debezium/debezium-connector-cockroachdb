@@ -12,18 +12,24 @@ import java.lang.reflect.Proxy;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import io.debezium.pipeline.source.snapshot.incremental.DefaultChunkQueryBuilder;
 import io.debezium.pipeline.source.snapshot.incremental.IncrementalSnapshotContext;
 import io.debezium.relational.Column;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import io.debezium.relational.Table;
+import io.debezium.relational.TableEditor;
 import io.debezium.relational.TableId;
 import io.debezium.spi.schema.DataCollectionId;
 
@@ -52,15 +58,32 @@ import io.debezium.spi.schema.DataCollectionId;
  * one query, {@code ORDER BY "id"} would be ambiguous or would order by the JSON value, because the value and
  * the column have the same name.</p>
  *
+ * <p>The columns that a query names are the ones of the table definition that the connector has, and the
+ * connector reads a definition again when an event differs from it. A table can lose a column before that:
+ * CockroachDB does not accept the name of a column from the start of a {@code DROP COLUMN} or after a
+ * {@code RENAME COLUMN}. The chunk query then fails, and it runs again without the columns that the table no
+ * longer has (see {@link #readTableChunkStatement}).</p>
+ *
  * @author Virag Tripathi
  */
 public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends DefaultChunkQueryBuilder<T> {
 
+    private static final Logger LOGGER = LoggerFactory.getLogger(CockroachDBChunkQueryBuilder.class);
+
     /** The name of the rows that the inner query selects. */
     private static final String ROWS = "chunk";
 
+    /** How CockroachDB reports a statement that names a column that the table does not have. */
+    private static final String UNDEFINED_COLUMN = "42703";
+
     /** The columns that the inner query selects, while the query is built. */
     private String columnsOfRows;
+
+    /** The chunk query that was built last, and what it was built from. */
+    private ChunkQuery lastChunkQuery;
+
+    /** The tables and their lost columns that the log has a line for. */
+    private final Set<String> reportedLostColumns = new HashSet<>();
 
     private final CockroachDBConnection connection;
 
@@ -74,16 +97,29 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
      * fails, so the statement that this method returns runs the query again after an error that passes (see
      * {@link CockroachDBConnection#withRetries}): with a new statement, which has the bounds of the chunk and
      * belongs to the connection that is open by then.
+     * <p>The statement also runs the query again when it fails because it names a column that the table has
+     * lost since the connector read its definition: without that column, whose field is then {@code null} in
+     * the records of the chunk, as it is in an event of the table until the connector reads the definition
+     * again. The query of the next chunk names every column of the definition again, because a
+     * {@code DROP COLUMN} that fails or is cancelled gives the column back.
      */
     @Override
     public PreparedStatement readTableChunkStatement(IncrementalSnapshotContext<T> context, Table table, String sql) throws SQLException {
-        final ChunkStatement statement = new ChunkStatement(context, table, sql, super.readTableChunkStatement(context, table, sql));
+        final ChunkQuery built = lastChunkQuery;
+        final ChunkQuery query = built != null && built.table() == table && built.sql().equals(sql) ? built : null;
+        final ChunkStatement statement = new ChunkStatement(context, table, sql, query, super.readTableChunkStatement(context, table, sql));
         return (PreparedStatement) Proxy.newProxyInstance(CockroachDBChunkQueryBuilder.class.getClassLoader(),
                 new Class<?>[]{ PreparedStatement.class }, statement);
     }
 
     @Override
     public String buildChunkQuery(IncrementalSnapshotContext<T> context, Table table, int limit, Optional<String> additionalCondition) {
+        final String sql = chunkQuery(context, table, limit, additionalCondition);
+        lastChunkQuery = new ChunkQuery(sql, table, limit, additionalCondition);
+        return sql;
+    }
+
+    private String chunkQuery(IncrementalSnapshotContext<T> context, Table table, int limit, Optional<String> additionalCondition) {
         final List<Column> captured = capturedColumns(table);
         final List<Column> bounds = getQueryColumns(context, table);
         final String rows = selecting(namesOf(captured, bounds), () -> super.buildChunkQuery(context, table, limit, additionalCondition));
@@ -165,19 +201,30 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
         return ROWS + "." + quoted(column);
     }
 
-    /** Does what the statement of a chunk query does, and runs the query again after an error that passes. */
+    /** A chunk query, and what {@link #buildChunkQuery} built it from. */
+    private record ChunkQuery(String sql, Table table, int limit, Optional<String> additionalCondition) {
+    }
+
+    /**
+     * Does what the statement of a chunk query does, and runs the query again after an error that passes and
+     * without the columns that the table has lost.
+     */
     private final class ChunkStatement implements InvocationHandler {
 
         private final IncrementalSnapshotContext<T> context;
         private final Table table;
-        private final String sql;
+        /** What the query was built from, or {@code null} for a query that this builder did not build. */
+        private final ChunkQuery query;
+        private String sql;
         private PreparedStatement statement;
         private boolean hasRun;
+        private int columnReads;
 
-        private ChunkStatement(IncrementalSnapshotContext<T> context, Table table, String sql, PreparedStatement statement) {
+        private ChunkStatement(IncrementalSnapshotContext<T> context, Table table, String sql, ChunkQuery query, PreparedStatement statement) {
             this.context = context;
             this.table = table;
             this.sql = sql;
+            this.query = query;
             this.statement = statement;
         }
 
@@ -196,17 +243,78 @@ public class CockroachDBChunkQueryBuilder<T extends DataCollectionId> extends De
 
         private ResultSet run() throws SQLException {
             if (hasRun) {
-                // The statement that failed can belong to a connection that the driver has closed.
-                try {
-                    statement.close();
-                }
-                catch (SQLException e) {
-                    // The next statement replaces it in any case.
-                }
-                statement = CockroachDBChunkQueryBuilder.super.readTableChunkStatement(context, table, sql);
+                prepareAgain();
             }
             hasRun = true;
-            return statement.executeQuery();
+            while (true) {
+                try {
+                    return statement.executeQuery();
+                }
+                catch (SQLException e) {
+                    if (!UNDEFINED_COLUMN.equals(e.getSQLState()) || !leavesOutLostColumns(e)) {
+                        throw e;
+                    }
+                    prepareAgain();
+                }
+            }
+        }
+
+        private void prepareAgain() throws SQLException {
+            // The statement that failed can belong to a connection that the driver has closed.
+            try {
+                statement.close();
+            }
+            catch (SQLException e) {
+                // The next statement replaces it in any case.
+            }
+            statement = CockroachDBChunkQueryBuilder.super.readTableChunkStatement(context, table, sql);
+        }
+
+        /**
+         * Builds the query again without the columns that the table has lost, after CockroachDB has reported
+         * that the query names a column that does not exist.
+         *
+         * @return whether the query to run is another one now. It is the same one when the table has every
+         *         column that the query names, so the column that does not exist is one of the condition of the
+         *         snapshot signal, and when the query cannot do without a lost column, which is one that bounds
+         *         the chunks.
+         */
+        private boolean leavesOutLostColumns(SQLException failure) throws SQLException {
+            // The number of reads has a limit, so that a table whose columns keep changing ends the chunk.
+            if (query == null || columnReads >= table.columns().size()) {
+                return false;
+            }
+            columnReads++;
+            final Set<String> existing;
+            try {
+                existing = connection.readColumnNames(table.id());
+            }
+            catch (SQLException e) {
+                // This one decides whether the chunk runs again: it can be an error that passes.
+                e.addSuppressed(failure);
+                throw e;
+            }
+            final List<String> lost = table.columns().stream().map(Column::name).filter(name -> !existing.contains(name)).collect(Collectors.toList());
+            if (existing.isEmpty() || lost.isEmpty()) {
+                return false;
+            }
+            if (getQueryColumns(context, table).stream().map(Column::name).anyMatch(lost::contains)) {
+                return false;
+            }
+            final TableEditor remaining = table.edit();
+            lost.forEach(remaining::removeColumn);
+            final String withoutLostColumns = chunkQuery(context, remaining.create(), query.limit(), query.additionalCondition());
+            if (withoutLostColumns.equals(sql)) {
+                return false;
+            }
+            if (reportedLostColumns.add(table.id() + ": " + lost)) {
+                LOGGER.info("Table {} no longer has the column(s) {} of the table definition that the connector has. The "
+                        + "incremental snapshot reads the table without them, and their fields are null in its records, until "
+                        + "the connector reads the definition again, which it does when an event of the table differs from it.",
+                        table.id(), lost);
+            }
+            sql = withoutLostColumns;
+            return true;
         }
     }
 
