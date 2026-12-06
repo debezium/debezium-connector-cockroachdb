@@ -161,6 +161,34 @@ public class CockroachDBIncrementalSnapshotTest {
                 .create();
     }
 
+    @Test
+    public void chunkQueriesNameTheColumnsOfTheTable() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of());
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+
+            assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
+                    .contains("(SELECT \"id\", \"text\", \"rowid\" FROM ")
+                    .contains(" ORDER BY \"rowid\" LIMIT ");
+            assertThat(queries.buildMaxPrimaryKeyQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
+                    .contains("(SELECT \"rowid\" FROM ")
+                    .contains(" ORDER BY \"rowid\" DESC LIMIT 1)");
+        }
+    }
+
+    @Test
+    public void chunkQueriesKeepTheKeyColumnsWhenColumnsAreFiltered() throws Exception {
+        CockroachDBConnectorConfig config = createConfig(Map.of("column.exclude.list", ".*\\.notes\\.(text|rowid)"));
+        try (CockroachDBConnection connection = new CockroachDBConnection(config)) {
+            ChunkQueryBuilder<TableId> queries = connection.chunkQueryBuilder(config);
+            IncrementalSnapshotContext<TableId> context = new SignalBasedIncrementalSnapshotContext<>();
+
+            assertThat(queries.buildChunkQuery(context, tableWithoutDeclaredPrimaryKey(), Optional.empty()))
+                    .contains("(SELECT \"id\", \"rowid\" FROM ");
+        }
+    }
+
     // ---------------------------------------------------------------------------------------
     // Values and chunk bounds of an incremental snapshot (debezium/dbz#3243). A chunk
     // query returns every value as a changefeed event carries it, which is what to_json

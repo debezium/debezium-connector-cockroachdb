@@ -216,6 +216,92 @@ public class CockroachDBVirtualColumnsIT extends AbstractCockroachDBPipelineIT {
     }
 
     @Test
+    public void shouldSnapshotIncrementallyTablesWhoseKeyOrColumnsAreHidden() throws Exception {
+        String database = "hidden_columns_testdb";
+        connection = openDatabase(database);
+        sql("ALTER DATABASE " + database + " SET PRIMARY REGION \"us-east1\"");
+        sql("CREATE TABLE s_signal (id STRING PRIMARY KEY, type STRING NOT NULL, data STRING)");
+        sql("CREATE TABLE s_hash (id INT8 NOT NULL, v STRING, PRIMARY KEY (id) USING HASH)");
+        sql("CREATE TABLE s_hidx (id INT8 PRIMARY KEY, v STRING NOT NULL, INDEX s_hidx_v (v) USING HASH)");
+        sql("CREATE TABLE s_nopk (id INT8 NOT NULL, v STRING)");
+        sql("CREATE TABLE s_rbr (id INT8 PRIMARY KEY, v STRING) LOCALITY REGIONAL BY ROW");
+        sql("CREATE TABLE s_virt (a INT8 NOT NULL, name STRING NOT NULL, lname STRING NOT NULL AS (lower(name)) VIRTUAL, PRIMARY KEY (lname, a))");
+        for (String table : List.of("s_hash", "s_hidx", "s_nopk", "s_rbr")) {
+            sql("INSERT INTO " + table + " (id, v) SELECT g, 'row ' || g FROM generate_series(1, 25) AS g");
+        }
+        sql("INSERT INTO s_virt (a, name) SELECT g, 'Name ' || g FROM generate_series(1, 25) AS g");
+
+        Map<String, String> config = baseConnectorConfig("hidden-columns-test", database,
+                "public.s_signal,public.s_hash,public.s_hidx,public.s_nopk,public.s_rbr,public.s_virt");
+        config.put("snapshot.mode", "no_data");
+        config.put("signal.data.collection", database + ".public.s_signal");
+        // Smaller than a table, so that every table takes several chunks and the key of a chunk bounds the next.
+        config.put("incremental.snapshot.chunk.size", "10");
+        startTask(config);
+
+        // The changefeed starts without a scan some time after the task has started, and it delivers no change
+        // from before its start. The connector streams once a change that is made now arrives.
+        boolean streaming = false;
+        for (int attempt = 0; attempt < 30 && !streaming; attempt++) {
+            sql("UPSERT INTO s_hash (id, v) VALUES (1001, 'live " + attempt + "')");
+            streaming = !pollForRecords(record -> record.topic().endsWith(".s_hash"), 1, 2).isEmpty();
+        }
+        assertThat(streaming).as("Should receive a row that was written while the connector streams").isTrue();
+
+        sql("INSERT INTO s_signal VALUES ('snapshot-1', 'execute-snapshot', '{\"data-collections\": ["
+                + List.of("s_hash", "s_hidx", "s_nopk", "s_rbr", "s_virt").stream()
+                        .map(table -> "\"" + database + ".public." + table + "\"")
+                        .collect(Collectors.joining(", "))
+                + "]}')");
+
+        Map<String, Set<Long>> snapshotIds = new HashMap<>();
+        Map<String, SourceRecord> sample = new HashMap<>();
+        for (int i = 0; i < 90 && snapshotIds.values().stream().mapToInt(Set::size).sum() < 126; i++) {
+            for (SourceRecord record : pollForRecords(1, 1)) {
+                if (!isIncrementalSnapshotRead(record)) {
+                    continue;
+                }
+                String table = record.topic().substring(record.topic().lastIndexOf('.') + 1);
+                Struct after = ((Struct) record.value()).getStruct("after");
+                snapshotIds.computeIfAbsent(table, name -> new TreeSet<>())
+                        .add(after.getInt64("s_virt".equals(table) ? "a" : "id"));
+                sample.putIfAbsent(table, record);
+            }
+        }
+
+        Set<Long> expected = new TreeSet<>();
+        for (long id = 1; id <= 25; id++) {
+            expected.add(id);
+        }
+        Set<Long> expectedWithLiveRow = new TreeSet<>(expected);
+        expectedWithLiveRow.add(1001L);
+        assertThat(snapshotIds.get("s_hash")).as("Hash-sharded primary key").isEqualTo(expectedWithLiveRow);
+        assertThat(snapshotIds.get("s_hidx")).as("Hash-sharded index").isEqualTo(expected);
+        assertThat(snapshotIds.get("s_nopk")).as("Table without a primary key").isEqualTo(expected);
+        assertThat(snapshotIds.get("s_rbr")).as("REGIONAL BY ROW table").isEqualTo(expected);
+        assertThat(snapshotIds.get("s_virt")).as("Virtual column in the primary key").isEqualTo(expected);
+
+        assertThat(fieldNames(sample.get("s_hash").keySchema())).containsExactly("id");
+        assertThat(fieldNames(sample.get("s_hidx").keySchema())).containsExactly("id");
+        assertThat(fieldNames(sample.get("s_nopk").keySchema())).containsExactly("rowid");
+        assertThat(fieldNames(sample.get("s_rbr").keySchema())).containsExactly("crdb_region", "id");
+        assertThat(fieldNames(sample.get("s_virt").keySchema())).containsExactly("lname", "a");
+
+        assertThat(fieldNames(sample.get("s_hash").valueSchema().field("after").schema())).containsExactly("id", "v");
+        assertThat(fieldNames(sample.get("s_hidx").valueSchema().field("after").schema())).containsExactly("id", "v");
+        assertThat(fieldNames(sample.get("s_nopk").valueSchema().field("after").schema())).containsExactly("id", "v", "rowid");
+        assertThat(fieldNames(sample.get("s_rbr").valueSchema().field("after").schema())).containsExactly("id", "v", "crdb_region");
+        assertThat(fieldNames(sample.get("s_virt").valueSchema().field("after").schema())).containsExactly("a", "name", "lname");
+
+        Struct region = (Struct) sample.get("s_rbr").key();
+        assertThat(region.getString("crdb_region")).isEqualTo("us-east1");
+        Struct person = ((Struct) sample.get("s_virt").value()).getStruct("after");
+        assertThat(person.getString("lname")).isEqualTo(person.getString("name").toLowerCase());
+        assertThat(((Struct) sample.get("s_virt").key()).getString("lname")).isEqualTo(person.getString("lname"));
+        assertThat(((Struct) sample.get("s_nopk").key()).getInt64("rowid")).isNotNull();
+    }
+
+    @Test
     public void shouldKeepTheComputedRegionOfARegionalByRowTableInTheRecordKey() throws Exception {
         // The region of such a table is a virtual column of the primary index. A row that moves to another
         // region arrives as a create with the new region in the message key and a delete with the old one, so
