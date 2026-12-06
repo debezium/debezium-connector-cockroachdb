@@ -31,12 +31,14 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.kafka.connect.data.Schema;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.cockroachdb.CockroachDBChangeRecordEmitter;
 import io.debezium.connector.cockroachdb.CockroachDBConnectorConfig;
+import io.debezium.connector.cockroachdb.CockroachDBValueConverterProvider;
 import io.debezium.connector.cockroachdb.SnapshotKeyValue;
 import io.debezium.connector.cockroachdb.serialization.ChangefeedJsonMapper;
 import io.debezium.data.ValueWrapper;
@@ -430,6 +432,44 @@ public class CockroachDBConnectionTest {
         final CockroachDBConnection lookup = connectionWhoseLookupOfTablesFailsWith(failure);
 
         assertThatThrownBy(() -> lookup.readSchema(new Tables(), null, "public", null, null, true)).isSameAs(failure);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // A column that takes its value from a sequence (debezium/dbz#3258): the JDBC driver
+    // reports it under the name of a serial type, and not under the name of its integer type.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void columnWithASequenceDefaultHasTheNameOfItsIntegerType() {
+        assertThat(connection.overrideColumn(Column.editor().name("id").type("bigserial").jdbcType(Types.BIGINT)).typeName()).isEqualTo("int8");
+        assertThat(connection.overrideColumn(Column.editor().name("id").type("serial").jdbcType(Types.INTEGER)).typeName()).isEqualTo("int4");
+        assertThat(connection.overrideColumn(Column.editor().name("id").type("smallserial").jdbcType(Types.SMALLINT)).typeName()).isEqualTo("int2");
+        assertThat(connection.overrideColumn(Column.editor().name("id").type("BIGSERIAL").jdbcType(Types.BIGINT)).typeName()).isEqualTo("int8");
+    }
+
+    @Test
+    public void columnWithASequenceDefaultHasTheSchemaOfItsIntegerType() {
+        final CockroachDBValueConverterProvider provider = new CockroachDBValueConverterProvider();
+        final Column big = connection.overrideColumn(Column.editor().name("id").type("bigserial").jdbcType(Types.BIGINT)).create();
+        final Column medium = connection.overrideColumn(Column.editor().name("id").type("serial").jdbcType(Types.INTEGER)).create();
+        final Column small = connection.overrideColumn(Column.editor().name("id").type("smallserial").jdbcType(Types.SMALLINT)).create();
+
+        assertThat(provider.schemaBuilder(big).build().type()).isEqualTo(Schema.Type.INT64);
+        assertThat(provider.schemaBuilder(medium).build().type()).isEqualTo(Schema.Type.INT32);
+        assertThat(provider.schemaBuilder(small).build().type()).isEqualTo(Schema.Type.INT16);
+        assertThat(big.typeExpression()).isEqualTo("int8");
+        assertThat(big.jdbcType()).isEqualTo(Types.BIGINT);
+    }
+
+    @Test
+    public void columnOfAnotherTypeKeepsTheNameOfItsType() {
+        assertThat(connection.overrideColumn(Column.editor().name("c").type("int8").jdbcType(Types.BIGINT)).typeName()).isEqualTo("int8");
+        assertThat(connection.overrideColumn(Column.editor().name("c").type("text").jdbcType(Types.VARCHAR)).typeName()).isEqualTo("text");
+        assertThat(connection.overrideColumn(Column.editor().name("c").type("numeric").jdbcType(Types.NUMERIC)).typeName()).isEqualTo("numeric");
+        // The name of an enumerated type, which the driver reports as VARCHAR.
+        assertThat(connection.overrideColumn(Column.editor().name("c").type("serial").jdbcType(Types.VARCHAR)).typeName()).isEqualTo("serial");
+        assertThat(connection.overrideColumn(Column.editor().name("c").type("bigserial").jdbcType(Types.VARCHAR)).typeName()).isEqualTo("bigserial");
+        assertThat(connection.overrideColumn(Column.editor().name("c").jdbcType(Types.BIGINT)).typeName()).isNull();
     }
 
     // ---------------------------------------------------------------------------------------
