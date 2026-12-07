@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Test;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.SnapshotRecord;
+import io.debezium.relational.TableId;
 
 /**
  * Tests for CockroachDB offset context.
@@ -226,6 +227,23 @@ public class CockroachDBOffsetContextTest {
         Map<String, ?> offset = ctx.getOffset();
         assertThat(offset.get(CockroachDBOffsetContext.CURSOR))
                 .isEqualTo(CockroachDBOffsetContext.CURSOR_INITIAL);
+    }
+
+    @Test
+    public void shouldSetTheTimeOfAnEventWithoutMovingTheTimestampOfTheOffsets() {
+        // The timestamp of the offsets is the time of the last resolved timestamp. An event has a time of its
+        // own (debezium/dbz#2925), also the read of an incremental snapshot, which passes the time of the read.
+        Instant resolved = Instant.parse("2026-03-05T07:23:26.971Z");
+        Instant changed = Instant.parse("2026-03-05T07:23:29.123456789Z");
+        offsetContext.setTimestamp(resolved);
+
+        offsetContext.event(new TableId("testdb", "public", "orders"), changed);
+
+        assertThat(offsetContext.getSourceInfo().getInt64("ts_ms")).isEqualTo(changed.toEpochMilli());
+        assertThat(offsetContext.getSourceInfo().getInt64("ts_ns")).isEqualTo(1772695409123456789L);
+        assertThat(offsetContext.getEventTime()).isEqualTo(changed);
+        assertThat(offsetContext.getTimestamp()).isEqualTo(resolved);
+        assertThat(offsetContext.getOffset().get(CockroachDBOffsetContext.TIMESTAMP)).isEqualTo(resolved.toEpochMilli());
     }
 
     @Test

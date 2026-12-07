@@ -102,6 +102,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
 
     private static final Logger LOGGER = LoggerFactory.getLogger(CockroachDBStreamingChangeEventSource.class);
 
+    /** The largest wall time, in nanoseconds, that the time of an event can hold. */
+    private static final BigDecimal MAX_WALL_TIME_NANOS = BigDecimal.valueOf(Long.MAX_VALUE);
+
     private static final String CHANGEFEED_OPTION_NAME = "[A-Za-z_][A-Za-z0-9_]*";
 
     /**
@@ -2839,14 +2842,16 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             }
 
             // Record the event's collection on the offset context so the source block carries
-            // schema and table (debezium/dbz#2432). The timestamp is passed through unchanged;
-            // it advances only on resolved timestamps, as before.
-            offsetContext.event(table, offsetContext.getTimestamp());
+            // schema and table (debezium/dbz#2432), and the time of the event (debezium/dbz#2925): the time
+            // of the row's change when the changefeed sends one, or else the time of the last resolved
+            // timestamp.
+            final Instant changed = timeOfRow(payloadNode, operation);
+            offsetContext.event(table, changed != null ? changed : offsetContext.getTimestamp());
             // Carry the row's own commit timestamp as source.ts_hlc (debezium/dbz#2919). It is
             // set, or cleared, for every event so one row's value never leaks onto the next. The
-            // updated option that the connector adds to a changefeed with an initial scan serves
-            // only to recognize scan rows (see isScanRow), so its timestamp is not emitted unless
-            // the configuration asks for one.
+            // updated option that the connector adds to every changefeed serves the connector
+            // itself (see isScanRow, createEventId and timeOfRow), so its timestamp is not emitted
+            // as source.ts_hlc unless the configuration asks for one.
             offsetContext.setHlc(isRowTimestampRequested() ? extractHlc(payloadNode) : null);
 
             CockroachDBChangeRecordEmitter emitter = new CockroachDBChangeRecordEmitter(
@@ -3008,6 +3013,37 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             }
         }
         return null;
+    }
+
+    /**
+     * Returns the time of the row of an event (debezium/dbz#2925), or {@code null} if the event carries none
+     * that can be read. The timestamp of the {@code updated} option comes first: it is the commit timestamp of a
+     * change and the timestamp of the scan for a row of an initial scan. A change without it has the MVCC
+     * timestamp of its row, which is its commit timestamp as well. The MVCC timestamp of a row of a scan is the
+     * time at which the row was written, and that is not the time of the event, so it is not taken.
+     */
+    static Instant timeOfRow(JsonNode payloadNode, Envelope.Operation operation) {
+        final JsonNode source = payloadNode.path("source");
+        final Instant updated = wallTimeOf(source.path("ts_hlc"));
+        if (updated != null || operation == Envelope.Operation.READ) {
+            return updated;
+        }
+        return wallTimeOf(source.path("mvcc_timestamp"));
+    }
+
+    /** Returns the wall time of a CockroachDB timestamp, or {@code null} if the value is not such a timestamp. */
+    private static Instant wallTimeOf(JsonNode timestampNode) {
+        if (!timestampNode.isValueNode() || timestampNode.isNull()) {
+            return null;
+        }
+        final BigDecimal timestamp = parseDecimalTimestamp(timestampNode.asText());
+        // The bounds are checked by comparison, because the conversion below would expand a large exponent.
+        if (timestamp == null || timestamp.compareTo(BigDecimal.ONE) < 0 || timestamp.compareTo(MAX_WALL_TIME_NANOS) > 0) {
+            return null;
+        }
+        // The integer part of a CockroachDB timestamp is the wall time in nanoseconds.
+        final long wallTimeNanos = timestamp.toBigInteger().longValueExact();
+        return Instant.ofEpochSecond(wallTimeNanos / 1_000_000_000L, wallTimeNanos % 1_000_000_000L);
     }
 
     private static String digestOfRowImages(JsonNode payloadNode) throws NoSuchAlgorithmException {

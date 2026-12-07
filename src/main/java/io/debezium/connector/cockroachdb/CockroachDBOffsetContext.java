@@ -99,6 +99,10 @@ public class CockroachDBOffsetContext extends CommonOffsetContext<SourceInfo> {
                 : new SignalBasedIncrementalSnapshotContext<>(false);
     }
 
+    /**
+     * Sets the timestamp of the offsets, which is the time of the last resolved timestamp. An event that
+     * carries no time of its own has this time in its source block.
+     */
     public void setTimestamp(Instant timestamp) {
         Instant previous = this.timestamp;
         this.timestamp = timestamp != null ? timestamp : Instant.EPOCH;
@@ -144,9 +148,13 @@ public class CockroachDBOffsetContext extends CommonOffsetContext<SourceInfo> {
         return sourceInfo.schema();
     }
 
+    /**
+     * Sets the table and the time of the event that is emitted next (debezium/dbz#2925). The time goes into the
+     * source block only. The timestamp of the offsets moves with the resolved timestamps.
+     */
     @Override
     public void event(DataCollectionId collectionId, Instant ts) {
-        setTimestamp(ts);
+        sourceInfo.setSourceTime(ts);
         if (collectionId instanceof TableId) {
             sourceInfo.tableEvent((TableId) collectionId);
         }
@@ -172,6 +180,11 @@ public class CockroachDBOffsetContext extends CommonOffsetContext<SourceInfo> {
 
     public Instant getTimestamp() {
         return this.timestamp;
+    }
+
+    /** Returns the time in the source block of the event that was set last. */
+    public Instant getEventTime() {
+        return sourceInfo.timestamp();
     }
 
     /**
