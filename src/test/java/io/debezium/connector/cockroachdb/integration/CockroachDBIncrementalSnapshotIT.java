@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb.integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -42,6 +43,7 @@ import org.testcontainers.kafka.ConfluentKafkaContainer;
 import org.testcontainers.utility.DockerImageName;
 
 import io.debezium.connector.cockroachdb.CockroachDBConnectorTask;
+import io.debezium.connector.cockroachdb.CockroachDBOffsetContext;
 
 /**
  * Integration test for signal-based incremental snapshots.
@@ -220,7 +222,15 @@ public class CockroachDBIncrementalSnapshotIT {
         assertThat(streamingRecords).as("Should receive streaming record").isNotEmpty();
         LOGGER.info("Streaming is active, received {} records", streamingRecords.size());
 
+        // The time of a change is the time of its commit (debezium/dbz#2925), also for a changefeed that
+        // writes to Kafka.
+        Struct streamed = ((Struct) streamingRecords.get(0).value()).getStruct("source");
+        assertThat(streamed.getInt64("ts_ns"))
+                .as("the streaming record carries the time of its commit")
+                .isEqualTo(new BigDecimal(streamed.getString("ts_hlc")).toBigInteger().longValueExact());
+
         // Now trigger incremental snapshot via the signaling table
+        long signalled = System.currentTimeMillis();
         LOGGER.info("Triggering incremental snapshot via signaling table...");
         try (Statement stmt = connection.createStatement()) {
             stmt.execute("INSERT INTO " + SIGNAL_TABLE + " VALUES ("
@@ -280,6 +290,17 @@ public class CockroachDBIncrementalSnapshotIT {
             assertThat(source.getString("snapshot"))
                     .as("incremental snapshot record must be marked as such in the source block")
                     .isEqualTo("incremental");
+            // The connector reads these rows itself, so the time of the event is the time of the read
+            // (debezium/dbz#2925).
+            assertThat(source.getInt64("ts_ms"))
+                    .as("incremental snapshot record carries the time at which the connector read the row")
+                    .isBetween(signalled, System.currentTimeMillis());
+            // The read moves the time of the event only. The timestamp of the offsets stays where the last
+            // resolved timestamp has put it.
+            assertThat(r.sourceOffset().get(CockroachDBOffsetContext.TIMESTAMP))
+                    .as("the timestamp of the offsets does not move with the read of a row")
+                    .isNotNull()
+                    .isNotEqualTo(source.getInt64("ts_ms"));
         }
     }
 

@@ -27,7 +27,7 @@ public class CockroachDBEventMetadataProvider implements EventMetadataProvider {
     @Override
     public Instant getEventTimestamp(DataCollectionId source, OffsetContext offset, Object key, Struct value) {
         if (offset instanceof CockroachDBOffsetContext ctx) {
-            return ctx.getTimestamp();
+            return ctx.getEventTime();
         }
         return null;
     }
