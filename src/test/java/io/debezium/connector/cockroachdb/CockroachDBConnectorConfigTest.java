@@ -432,9 +432,9 @@ public class CockroachDBConnectorConfigTest {
         Path caCert = tmp.resolve("ca.pem");
         Path clientCert = tmp.resolve("client.crt");
         Path clientKey = tmp.resolve("client.key");
-        Files.writeString(caCert, "ca");
-        Files.writeString(clientCert, "client-cert");
-        Files.writeString(clientKey, "client-key");
+        Files.writeString(caCert, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n");
+        Files.writeString(clientCert, "-----BEGIN CERTIFICATE-----\nCLIENT\n-----END CERTIFICATE-----\n");
+        Files.writeString(clientKey, "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n");
         Configuration config = baseProps()
                 .with("cockroachdb.changefeed.sink.tls.ca.cert.file", caCert.toString())
                 .with("cockroachdb.changefeed.sink.tls.client.cert.file", clientCert.toString())
@@ -443,6 +443,100 @@ public class CockroachDBConnectorConfigTest {
         assertThat(config.validateAndRecord(
                 CockroachDBConnectorConfig.ALL_FIELDS,
                 CockroachDBConnectorConfigTest::failOnProblem)).isTrue();
+    }
+
+    @Test
+    public void shouldRejectSinkTlsFilesWithoutPemContent(@TempDir Path tmp) throws Exception {
+        Path noCertificate = tmp.resolve("ca.pem");
+        Path noKey = tmp.resolve("client.key");
+        Files.writeString(noCertificate, "any-other-file-content");
+        Files.writeString(noKey, "-----BEGIN CERTIFICATE-----\nCLIENT\n-----END CERTIFICATE-----\n");
+        Configuration config = baseProps()
+                .with("cockroachdb.changefeed.sink.tls.ca.cert.file", noCertificate.toString())
+                .with("cockroachdb.changefeed.sink.tls.client.key.file", noKey.toString())
+                .build();
+        StringBuilder problemMessage = new StringBuilder();
+        boolean ok = config.validateAndRecord(
+                CockroachDBConnectorConfig.ALL_FIELDS,
+                (String message) -> problemMessage.append(message));
+        assertThat(ok).isFalse();
+        assertThat(problemMessage.toString())
+                .contains("File does not contain a PEM certificate: " + noCertificate)
+                .contains("File does not contain a PEM private key: " + noKey)
+                .doesNotContain("any-other-file-content");
+    }
+
+    @Test
+    public void shouldCheckSinkTlsFilesForPemWithAKafkaSinkOnly(@TempDir Path tmp) throws Exception {
+        Path noCertificate = tmp.resolve("ca.pem");
+        Files.writeString(noCertificate, "any-other-file-content");
+        Configuration config = baseProps()
+                .with("cockroachdb.changefeed.sink.type", "sinkless")
+                .with("cockroachdb.changefeed.sink.tls.ca.cert.file", noCertificate.toString())
+                .build();
+        StringBuilder problemMessage = new StringBuilder();
+        config.validateAndRecord(
+                CockroachDBConnectorConfig.ALL_FIELDS,
+                (String message) -> problemMessage.append(message));
+        assertThat(problemMessage.toString()).doesNotContain("PEM");
+    }
+
+    @Test
+    public void shouldAcceptThePrivateKeyFormsOfPem(@TempDir Path tmp) throws Exception {
+        for (String type : new String[]{ "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "ENCRYPTED PRIVATE KEY" }) {
+            Path key = tmp.resolve("client.key");
+            Files.writeString(key, "Bag Attributes\n-----BEGIN " + type + "-----\nKEY\n-----END " + type + "-----\n");
+            Configuration config = baseProps()
+                    .with("cockroachdb.changefeed.sink.tls.client.key.file", key.toString())
+                    .build();
+            assertThat(config.validateAndRecord(
+                    CockroachDBConnectorConfig.ALL_FIELDS,
+                    CockroachDBConnectorConfigTest::failOnProblem)).isTrue();
+        }
+    }
+
+    @Test
+    public void shouldAcceptTheCertificateFormsOfPem(@TempDir Path tmp) throws Exception {
+        for (String type : new String[]{ "CERTIFICATE", "TRUSTED CERTIFICATE", "X509 CERTIFICATE" }) {
+            Path certificate = tmp.resolve("ca.pem");
+            Files.writeString(certificate, "-----BEGIN " + type + "-----\nCA\n-----END " + type + "-----\n");
+            Configuration config = baseProps()
+                    .with("cockroachdb.changefeed.sink.tls.ca.cert.file", certificate.toString())
+                    .build();
+            assertThat(config.validateAndRecord(
+                    CockroachDBConnectorConfig.ALL_FIELDS,
+                    CockroachDBConnectorConfigTest::failOnProblem)).isTrue();
+        }
+    }
+
+    @Test
+    public void shouldRejectAClientCertificateFileWithoutPemContent(@TempDir Path tmp) throws Exception {
+        Path noCertificate = tmp.resolve("client.pem");
+        Files.writeString(noCertificate, "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n");
+        Configuration config = baseProps()
+                .with("cockroachdb.changefeed.sink.tls.client.cert.file", noCertificate.toString())
+                .build();
+        StringBuilder problemMessage = new StringBuilder();
+        boolean ok = config.validateAndRecord(
+                CockroachDBConnectorConfig.ALL_FIELDS,
+                (String message) -> problemMessage.append(message));
+        assertThat(ok).isFalse();
+        assertThat(problemMessage.toString()).contains("File does not contain a PEM certificate: " + noCertificate);
+    }
+
+    @Test
+    public void shouldShowTheSinkUriMaskedInTheValidationMessage() {
+        Configuration config = baseProps()
+                .with("cockroachdb.changefeed.sink.uri", "kafka://kafka:9092?sasl_password=sink-password-value&topic_prefix=foo")
+                .build();
+        StringBuilder problemMessage = new StringBuilder();
+        boolean ok = config.validateAndRecord(
+                CockroachDBConnectorConfig.ALL_FIELDS,
+                (String message) -> problemMessage.append(message));
+        assertThat(ok).isFalse();
+        assertThat(problemMessage.toString())
+                .contains("kafka://kafka:9092?sasl_password=********&topic_prefix=********")
+                .doesNotContain("sink-password-value");
     }
 
     @Test

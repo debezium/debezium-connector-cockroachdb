@@ -430,6 +430,42 @@ public class CockroachDBStreamingChangeEventSourceTest {
     }
 
     @Test
+    void failureOfTheSinkChangefeedDoesNotCarryTheSinkUri() throws Exception {
+        final CockroachDBStreamingChangeEventSource source = source(baseConfig().with("snapshot.mode", "initial")
+                .with("cockroachdb.changefeed.sink.uri", "kafka://broker:9093?sasl_enabled=true&sasl_user=app&sasl_password=s3cret").build());
+        final Statement statement = statementOnAClusterAt("1795243641446371339.0000000000");
+        // CockroachDB repeats the statement in the message of a syntax error.
+        when(statement.execute(anyString())).thenAnswer(invocation -> {
+            throw new SQLException("ERROR: at or near \"garbage\": syntax error\n  Detail: source SQL:\n" + invocation.getArgument(0), "42601");
+        });
+
+        SQLException failure = null;
+        try {
+            source.executeSinkChangefeed(statement, List.of(new TableId("testdb", "public", "orders")), null, false);
+        }
+        catch (SQLException e) {
+            failure = e;
+        }
+
+        assertThat((Throwable) failure).isNotNull();
+        assertThat(failure.getSQLState()).isEqualTo("42601");
+        assertThat(failure.getMessage()).contains("syntax error", "sasl_password=********").doesNotContain("s3cret");
+        assertThat(failure.getCause()).isNull();
+    }
+
+    @Test
+    void consumerBootstrapServersAreTheBrokersOfTheSinkUri() {
+        final Configuration.Builder withParameters = baseConfig()
+                .with("cockroachdb.changefeed.sink.uri", "kafka://broker:9093?sasl_enabled=true&sasl_user=app&sasl_password=s3cret");
+
+        assertThat(CockroachDBStreamingChangeEventSource.consumerBootstrapServers(new CockroachDBConnectorConfig(withParameters.build())))
+                .isEqualTo("broker:9093");
+        assertThat(CockroachDBStreamingChangeEventSource.consumerBootstrapServers(new CockroachDBConnectorConfig(
+                withParameters.with("cockroachdb.changefeed.kafka.bootstrap.servers", "other:9092").build())))
+                .isEqualTo("other:9092");
+    }
+
+    @Test
     void scansAtTheCurrentClusterTimestamp() throws Exception {
         final CockroachDBStreamingChangeEventSource source = source(baseConfig().with("snapshot.mode", "initial").build());
         final TableId orders = new TableId("testdb", "public", "orders");
