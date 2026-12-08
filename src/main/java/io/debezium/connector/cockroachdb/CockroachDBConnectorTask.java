@@ -6,6 +6,7 @@
 package io.debezium.connector.cockroachdb;
 
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -213,6 +214,22 @@ public class CockroachDBConnectorTask extends BaseSourceTask<CockroachDBPartitio
                 LOGGER.warn("Error closing schema", e);
             }
         }
+    }
+
+    /** The configuration that is logged shows the sink URI masked (see {@link ChangefeedSinkUri}). */
+    @Override
+    protected Configuration withMaskedSensitiveOptions(Configuration config) {
+        final Configuration masked = super.withMaskedSensitiveOptions(config);
+        final String sinkUri = masked.getString(CockroachDBConnectorConfig.CHANGEFEED_SINK_URI);
+        return sinkUri == null ? masked
+                : masked.edit().with(CockroachDBConnectorConfig.CHANGEFEED_SINK_URI, ChangefeedSinkUri.mask(sinkUri)).build();
+    }
+
+    @Override
+    protected Map<String, String> getMaskedConfigurationMap(Map<String, String> props) {
+        final Map<String, String> masked = new HashMap<>(super.getMaskedConfigurationMap(props));
+        masked.computeIfPresent(CockroachDBConnectorConfig.CHANGEFEED_SINK_URI.name(), (name, uri) -> ChangefeedSinkUri.mask(uri));
+        return masked;
     }
 
     @Override
