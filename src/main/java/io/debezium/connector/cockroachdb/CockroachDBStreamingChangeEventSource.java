@@ -523,6 +523,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         scansAtStart.clear();
         tablesWithNewChangefeed.clear();
         resolvedTimestamps = new ResolvedTimestamps(tables);
+        // What every table has reached is known again once each of them has delivered a resolved timestamp.
+        offsetContext.setResolvedTimestamp(null);
         reusedCursorsRecorded = false;
         if (config.isSinklessChangefeed()) {
             // A sinkless changefeed is created and streamed in a single executeQuery during
@@ -2779,6 +2781,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                         rememberStartsLaterThan(cursor, offsetContext);
                     }
                     offsetContext.setCursor(cursor);
+                    // The events that follow carry it as source.resolved_ts (debezium/dbz#3270).
+                    offsetContext.setResolvedTimestamp(cursor);
                     // From here on a changefeed can start at the cursor also for a table that was ahead of it.
                     offsetContext.removeChangefeedStartsUpTo(cursor);
                     LOGGER.debug("Received resolved timestamp: {}, cursor set to {}", resolvedTs, cursor);

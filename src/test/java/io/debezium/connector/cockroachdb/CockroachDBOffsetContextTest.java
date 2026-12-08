@@ -254,4 +254,17 @@ public class CockroachDBOffsetContextTest {
         offsetContext.setHlc(null);
         assertThat(offsetContext.getSourceInfo().getString("ts_hlc")).isNull();
     }
+
+    @Test
+    public void shouldCarryTheResolvedTimestampInTheSourceBlockOnly() {
+        // The resolved timestamp that every captured table has reached (debezium/dbz#3270). The offsets hold it
+        // as the cursor, so they do not change.
+        assertThat(offsetContext.getSourceInfo().getString("resolved_ts")).isNull();
+        String offsets = offsetContext.getOffset().toString();
+
+        offsetContext.setResolvedTimestamp("1747243394200039000.0000000000");
+
+        assertThat(offsetContext.getSourceInfo().getString("resolved_ts")).isEqualTo("1747243394200039000.0000000000");
+        assertThat(offsetContext.getOffset().toString()).isEqualTo(offsets);
+    }
 }

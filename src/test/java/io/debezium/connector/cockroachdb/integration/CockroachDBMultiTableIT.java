@@ -7,6 +7,7 @@ package io.debezium.connector.cockroachdb.integration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.Statement;
@@ -346,6 +347,34 @@ public class CockroachDBMultiTableIT {
         boolean hasCustomerRecords = topicsSeen.stream().anyMatch(t -> t.contains(CUSTOMERS_TABLE));
         assertThat(hasOrderRecords).as("Should have insert from " + ORDERS_TABLE).isTrue();
         assertThat(hasCustomerRecords).as("Should have insert from " + CUSTOMERS_TABLE).isTrue();
+
+        // By now each of the two tables has delivered resolved timestamps. A change that follows carries the
+        // one that both tables have reached in source.resolved_ts (debezium/dbz#3270). CockroachDB sends a row
+        // before the resolved timestamp that covers it, so that one is earlier than the commit of the change.
+        try (Statement stmt = connection.createStatement()) {
+            stmt.execute("INSERT INTO " + ORDERS_TABLE + " VALUES (11, 'LaterOrder', 10.00, 'NEW')");
+            stmt.execute("INSERT INTO " + CUSTOMERS_TABLE + " VALUES (11, 'LaterCustomer', 'later@test.com', 'premium')");
+        }
+        Map<String, SourceRecord> laterInserts = new HashMap<>();
+        for (int i = 0; i < maxAttempts && laterInserts.size() < 2; i++) {
+            List<SourceRecord> records = task.poll();
+            if (records != null) {
+                for (SourceRecord record : records) {
+                    if (record.key() instanceof Struct key && Long.valueOf(11L).equals(key.get("id")) && record.value() instanceof Struct) {
+                        laterInserts.putIfAbsent(record.topic(), record);
+                    }
+                }
+            }
+            Thread.sleep(1000);
+        }
+        assertThat(laterInserts).as("The later insert of each table").hasSize(2);
+        for (SourceRecord record : laterInserts.values()) {
+            Struct source = ((Struct) record.value()).getStruct("source");
+            String resolved = source.getString("resolved_ts");
+            assertThat(resolved).as("source.resolved_ts of the insert on %s", record.topic()).isNotNull().matches("\\d+\\.\\d{10}");
+            assertThat(new BigDecimal(resolved)).as("Earlier than the commit of the insert on %s", record.topic())
+                    .isLessThan(new BigDecimal(source.getString("ts_hlc")));
+        }
     }
 
     /**

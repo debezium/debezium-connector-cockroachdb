@@ -44,6 +44,7 @@ import io.debezium.engine.format.Json;
  * CockroachDB committed the change, and a row of the initial scan has the time of the scan. The test compares
  * the fields with the MVCC timestamp that CockroachDB reports for the row. The rows of a run that only scans
  * come without a timestamp and have the time at which the connector started.
+ * A change that follows a resolved timestamp carries it in {@code source.resolved_ts} (debezium/dbz#3270).
  */
 @Testcontainers
 public class CockroachDBSourceTimeIT {
@@ -175,7 +176,39 @@ public class CockroachDBSourceTimeIT {
             assertThat(row.path("source").hasNonNull("ts_hlc")).as("No timestamp from the changefeed").isFalse();
             assertThat(sourceMillis(row)).as("The time of the start").isBetween(before, after);
             assertThat(sourceMillis(row)).as("The same time for every row").isEqualTo(sourceMillis(rows.get(0)));
+            assertThat(row.path("source").hasNonNull("resolved_ts")).as("No resolved timestamp in a run that only scans").isFalse();
         }
+    }
+
+    @Test
+    public void shouldEmitTheResolvedTimestampThatTheConnectorHasReceived() throws Exception {
+        BigDecimal beforeTheStart = clusterTimestamp();
+        List<JsonNode> events = start(connectorProperties());
+
+        // The scan ends with the first resolved timestamp, so its first row comes before the connector has one.
+        waitUntil(() -> !rowsOfTheScan(events).isEmpty(), 60);
+        assertThat(rowsOfTheScan(events)).isNotEmpty();
+        assertThat(rowsOfTheScan(events).get(0).path("source").hasNonNull("resolved_ts")).as("No resolved timestamp during the scan").isFalse();
+
+        // CockroachDB sends a resolved timestamp every two seconds. A row that is inserted after one carries it.
+        JsonNode create = null;
+        BigDecimal committed = null;
+        for (int id = 10; id < 40 && (create == null || !create.path("source").hasNonNull("resolved_ts")); id++) {
+            try (Statement stmt = connection.createStatement()) {
+                stmt.execute("INSERT INTO " + TABLE_NAME + " VALUES (" + id + ", 1.00)");
+            }
+            committed = mvccTimestampOfRow(id);
+            final int inserted = id;
+            waitUntil(() -> createOf(events, inserted) != null, 60);
+            create = createOf(events, inserted);
+            assertThat(create).as("The create of row %s", inserted).isNotNull();
+        }
+
+        String resolved = create.path("source").path("resolved_ts").asText(null);
+        assertThat(resolved).as("source.resolved_ts of a create after the scan").isNotNull().matches("\\d+\\.\\d{10}");
+        // CockroachDB sends a row before the resolved timestamp that covers it, so the resolved timestamp that
+        // the connector had when the row arrived is earlier than the commit of the row.
+        assertThat(new BigDecimal(resolved)).isGreaterThan(beforeTheStart).isLessThan(committed);
     }
 
     /**
@@ -289,6 +322,22 @@ public class CockroachDBSourceTimeIT {
     }
 
     /** CockroachDB can deliver an event more than once, so the test takes the first event of each operation. */
+    private BigDecimal clusterTimestamp() throws Exception {
+        try (Statement stmt = connection.createStatement();
+                ResultSet rs = stmt.executeQuery("SELECT cluster_logical_timestamp()")) {
+            assertThat(rs.next()).isTrue();
+            return rs.getBigDecimal(1);
+        }
+    }
+
+    /** The first create event of a row. CockroachDB can deliver an event more than once. */
+    private static JsonNode createOf(List<JsonNode> events, int id) {
+        return events.stream()
+                .filter(event -> "c".equals(event.path("op").asText()) && event.path("after").path("id").asInt() == id)
+                .findFirst()
+                .orElse(null);
+    }
+
     private static Map<String, JsonNode> firstOfEachOperation(List<JsonNode> events) {
         Map<String, JsonNode> first = new HashMap<>();
         for (JsonNode event : events) {

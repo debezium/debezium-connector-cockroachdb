@@ -764,6 +764,34 @@ public class CockroachDBChangefeedReuseTest {
     }
 
     @Test
+    void putsTheResolvedTimestampThatEveryTableHasReachedIntoTheSourceBlock() throws Exception {
+        // source.resolved_ts (debezium/dbz#3270): nothing as long as one table has delivered no resolved
+        // timestamp, then the lowest of the latest ones.
+        final String stored = "1795243650000000000.0000000000";
+        final String ahead = "1795243670000000000.0000000000";
+        final String lowest = "1795243660000000000.0000000000";
+        final String furtherAhead = "1795243680000000000.0000000000";
+        final Statement cluster = clusterListing("1795243641446371339.0000000000", new String[][]{ { "public", "acct" }, { "public", "orders" } },
+                new String[]{ "1041", "running", streaming("orders") });
+        final CockroachDBOffsetContext offsets = offsetsAt(stored, "repro.reprodb.public.acct:0", "repro.reprodb.public.orders:0");
+        final CockroachDBStreamingChangeEventSource source = source(Map.of(), dispatcher());
+        source.createChangefeeds(connectionFor(cluster), List.of(ACCT, ORDERS), offsets, true);
+        // What the tables had reached before this start of the changefeeds does not count.
+        verify(offsets).setResolvedTimestamp(null);
+
+        source.processChangefeedEvent(null, "{\"resolved\":\"" + ahead + "\"}", ACCT, offsets);
+        verify(offsets, never()).setResolvedTimestamp(anyString());
+
+        source.processChangefeedEvent(null, "{\"resolved\":\"" + lowest + "\"}", ORDERS, offsets);
+        verify(offsets).setResolvedTimestamp(lowest);
+
+        // acct moves on and orders does not, so what every table has reached stays the same.
+        source.processChangefeedEvent(null, "{\"resolved\":\"" + furtherAhead + "\"}", ACCT, offsets);
+        verify(offsets, never()).setResolvedTimestamp(ahead);
+        verify(offsets, never()).setResolvedTimestamp(furtherAhead);
+    }
+
+    @Test
     void keepsTheStartOfAChangefeedThatHasDeliveredNothingYetWhenTheCursorMovesBack() throws Exception {
         // The topic of acct still held a resolved timestamp of the changefeed that had ended. The new
         // changefeed of acct has delivered nothing yet, so where it started is what counts for acct.
