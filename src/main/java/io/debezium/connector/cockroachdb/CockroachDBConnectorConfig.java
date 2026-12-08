@@ -5,12 +5,17 @@
  */
 package io.debezium.connector.cockroachdb;
 
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.regex.Pattern;
 
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigDef.Importance;
@@ -477,13 +482,16 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
         }
     }
 
+    private static final Pattern PEM_CERTIFICATE = Pattern.compile("-----BEGIN (?:[A-Z0-9]{1,20} ){0,3}CERTIFICATE-----");
+    private static final Pattern PEM_PRIVATE_KEY = Pattern.compile("-----BEGIN (?:[A-Z0-9]{1,20} ){0,3}PRIVATE KEY-----");
+
     public static final Field CHANGEFEED_SINK_TLS_CA_CERT_FILE = Field.create("cockroachdb.changefeed.sink.tls.ca.cert.file")
             .withDisplayName("Changefeed sink CA certificate file")
             .withType(Type.STRING)
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_ADVANCED))
             .withWidth(Width.LONG)
             .withImportance(Importance.MEDIUM)
-            .withValidation(CockroachDBConnectorConfig::validateOptionalReadableFile)
+            .withValidation(CockroachDBConnectorConfig::validateOptionalCertificateFile)
             .withDescription("Path to a PEM-encoded CA certificate file. "
                     + "When set, the connector reads the file, base64-encodes it, and adds the CA "
                     + "certificate to the changefeed sink URI in the form expected by the configured "
@@ -496,7 +504,7 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_ADVANCED))
             .withWidth(Width.LONG)
             .withImportance(Importance.MEDIUM)
-            .withValidation(CockroachDBConnectorConfig::validateOptionalReadableFile)
+            .withValidation(CockroachDBConnectorConfig::validateOptionalCertificateFile)
             .withDescription("Path to a PEM-encoded client certificate file. "
                     + "When set, the connector reads the file, base64-encodes it, and adds the client "
                     + "certificate to the changefeed sink URI in the form expected by the configured "
@@ -509,7 +517,7 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
             .withGroup(Field.createGroupEntry(Field.Group.CONNECTOR_ADVANCED))
             .withWidth(Width.LONG)
             .withImportance(Importance.MEDIUM)
-            .withValidation(CockroachDBConnectorConfig::validateOptionalReadableFile)
+            .withValidation(CockroachDBConnectorConfig::validateOptionalPrivateKeyFile)
             .withDescription("Path to a PEM-encoded client private key file. "
                     + "When set, the connector reads the file, base64-encodes it, and adds the client "
                     + "key to the changefeed sink URI in the form expected by the configured sink type "
@@ -1090,9 +1098,42 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
         }
         String lower = value.toLowerCase(Locale.ROOT);
         if (lower.contains("topic_name=") || lower.contains("topic_prefix=")) {
-            problems.accept(field, value, "Do not set 'topic_name' or 'topic_prefix' in the sink URI. The connector "
+            problems.accept(field, ChangefeedSinkUri.mask(value), "Do not set 'topic_name' or 'topic_prefix' in the sink URI. The connector "
                     + "manages intermediate topic naming; use the 'cockroachdb.changefeed.sink.topic.prefix' property "
                     + "(or 'topic.prefix') to control the topic prefix.");
+            return 1;
+        }
+        return 0;
+    }
+
+    private static int validateOptionalCertificateFile(Configuration config, Field field, Field.ValidationOutput problems) {
+        return validateOptionalPemFile(config, field, problems, PEM_CERTIFICATE, "a PEM certificate");
+    }
+
+    private static int validateOptionalPrivateKeyFile(Configuration config, Field field, Field.ValidationOutput problems) {
+        return validateOptionalPemFile(config, field, problems, PEM_PRIVATE_KEY, "a PEM private key");
+    }
+
+    /**
+     * CockroachDB accepts PEM content only for the TLS parameters of a Kafka sink. A file with other content
+     * is refused here, and not when CockroachDB refuses the changefeed. The sink TLS files are used for a
+     * Kafka sink only, so the other sink types keep the check for a readable file.
+     */
+    private static int validateOptionalPemFile(Configuration config, Field field, Field.ValidationOutput problems, Pattern block, String what) {
+        final int errors = validateOptionalReadableFile(config, field, problems);
+        final String value = config.getString(field);
+        if (errors > 0 || value == null || value.isEmpty() || !"kafka".equalsIgnoreCase(config.getString(CHANGEFEED_SINK_TYPE))) {
+            return errors;
+        }
+        try {
+            final String content = new String(Files.readAllBytes(Path.of(value)), StandardCharsets.ISO_8859_1);
+            if (!block.matcher(content).find()) {
+                problems.accept(field, value, "File does not contain " + what + ": " + value);
+                return 1;
+            }
+        }
+        catch (IOException e) {
+            problems.accept(field, value, "File cannot be read: " + value);
             return 1;
         }
         return 0;
