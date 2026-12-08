@@ -729,6 +729,49 @@ public class CockroachDBConnectionTest {
     }
 
     @Test
+    public void snapshotQueryThatIsCanceledWithItsSessionRunsAgainOnANewConnection() throws Exception {
+        // CockroachDB can answer the query of a session that it closes, after CANCEL SESSION or while the node
+        // drains, with "query execution canceled" before the connection ends. The driver reports that error
+        // and closes the connection (debezium/dbz#3272).
+        final List<Connection> connections = new ArrayList<>();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), connections, new ArrayList<>()), true);
+        final AtomicInteger attempts = new AtomicInteger();
+
+        final String rows = snapshot.withRetries(() -> {
+            final Connection session = snapshot.connection();
+            if (attempts.incrementAndGet() == 1) {
+                when(session.isClosed()).thenReturn(true);
+                throw new SQLException("ERROR: query execution canceled", "57014");
+            }
+            return "rows";
+        });
+
+        assertThat(rows).isEqualTo("rows");
+        assertThat(attempts).hasValue(2);
+        assertThat(connections).hasSize(2);
+    }
+
+    @Test
+    public void snapshotQueryThatIsCanceledAloneDoesNotRunAgain() throws Exception {
+        // A statement timeout or CANCEL QUERY ends the query and leaves its session open.
+        final List<Connection> connections = new ArrayList<>();
+        final CockroachDBConnection snapshot = new CockroachDBConnection(configThatRetriesAtOnce(),
+                connectionsThatRecord(new ArrayList<>(), connections, new ArrayList<>()), true);
+        final AtomicInteger attempts = new AtomicInteger();
+        final SQLException failure = new SQLException("ERROR: query execution canceled due to statement timeout", "57014");
+
+        assertThatThrownBy(() -> snapshot.withRetries(() -> {
+            snapshot.connection();
+            attempts.incrementAndGet();
+            throw failure;
+        })).isSameAs(failure);
+
+        assertThat(attempts).hasValue(1);
+        assertThat(connections).hasSize(1);
+    }
+
+    @Test
     public void maximumKeyQueryThatLosesItsConnectionRunsAgainOnANewOne() throws Exception {
         final List<List<String>> sessions = new ArrayList<>();
         final List<Connection> connections = new ArrayList<>();
