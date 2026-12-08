@@ -64,6 +64,7 @@ public class CockroachDBConnection extends JdbcConnection {
     private static final String STATEMENT_COMPLETION_UNKNOWN = "40003";
     private static final String DEADLOCK_DETECTED = "40P01";
     private static final String ADMIN_SHUTDOWN = "57P01";
+    private static final String QUERY_CANCELED = "57014";
     private static final String CONNECTION_EXCEPTION_CLASS_PREFIX = "08";
     private static final String SYNTAX_ERROR = "42601";
 
@@ -320,11 +321,12 @@ public class CockroachDBConnection extends JdbcConnection {
     /**
      * Runs a query of an incremental snapshot, and runs it again when it fails with an error that passes: the
      * connection is lost, the node shuts down, or CockroachDB asks the client to run the transaction again
-     * (see {@link #isTransientError}). The incremental snapshot gives up a table whose query fails, so without
-     * another attempt one such error would end the snapshot of the table. The query runs again up to
-     * {@code connection.max.retries} times, after {@code connection.retry.delay.ms} multiplied by the number
-     * of the attempt. Before it runs again there is a connection: one that cannot be opened has had the
-     * attempts of {@link #createConnectionFactory}, and its failure ends the query.
+     * (see {@link #isTransientError}). A query that CockroachDB cancels together with its session has lost its
+     * connection as well (see {@link #isCanceledWithItsSession}). The incremental snapshot gives up a table
+     * whose query fails, so without another attempt one such error would end the snapshot of the table. The
+     * query runs again up to {@code connection.max.retries} times, after {@code connection.retry.delay.ms}
+     * multiplied by the number of the attempt. Before it runs again there is a connection: one that cannot be
+     * opened has had the attempts of {@link #createConnectionFactory}, and its failure ends the query.
      */
     public <T> T withRetries(SnapshotQuery<T> query) throws SQLException {
         final int retries = connectorConfig.getConnectionMaxRetries();
@@ -333,7 +335,7 @@ public class CockroachDBConnection extends JdbcConnection {
                 return query.run();
             }
             catch (SQLException e) {
-                if (!isTransientError(e) || attempt > retries) {
+                if (attempt > retries || !(isTransientError(e) || isCanceledWithItsSession(e))) {
                     throw e;
                 }
                 final long delay = connectorConfig.getConnectionRetryDelayMs() * attempt;
@@ -348,6 +350,26 @@ public class CockroachDBConnection extends JdbcConnection {
                 }
                 connection();
             }
+        }
+    }
+
+    /**
+     * CockroachDB can answer the query of a session that it closes, after {@code CANCEL SESSION} or while the
+     * node drains, with "query execution canceled" before it ends the connection (debezium/dbz#3272). The
+     * driver reports that error and closes the connection, so the query has lost its connection like one that
+     * fails with an I/O error. A query that is canceled alone, by {@code CANCEL QUERY} or by a statement
+     * timeout, keeps its connection and does not run again.
+     */
+    private boolean isCanceledWithItsSession(SQLException e) {
+        if (!QUERY_CANCELED.equals(e.getSQLState())) {
+            return false;
+        }
+        try {
+            return !isConnected();
+        }
+        catch (SQLException unknown) {
+            e.addSuppressed(unknown);
+            return false;
         }
     }
 
