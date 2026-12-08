@@ -667,6 +667,40 @@ public class CockroachDBConnectorConfigTest {
     }
 
     // ---------------------------------------------------------------------------------------
+    // Transaction metadata (debezium/dbz#3269): a changefeed does not report which rows a
+    // transaction changed together, so the connector refuses the option. The task runs the same
+    // check of the fields when it starts. Before, the option was accepted and no event passed
+    // the transaction monitor.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    public void shouldRejectTransactionMetadata() {
+        Configuration config = baseProps()
+                .with(CockroachDBConnectorConfig.PROVIDE_TRANSACTION_METADATA, "true")
+                .build();
+        StringBuilder problemMessage = new StringBuilder();
+        boolean ok = config.validateAndRecord(
+                CockroachDBConnectorConfig.ALL_FIELDS,
+                (String message) -> problemMessage.append(message));
+        assertThat(ok).isFalse();
+        assertThat(problemMessage.toString()).contains("provide.transaction.metadata", "cannot provide transaction metadata");
+    }
+
+    @Test
+    public void shouldAcceptAConfigurationThatDoesNotAskForTransactionMetadata() {
+        for (Configuration config : List.of(
+                baseProps().build(),
+                baseProps().with(CockroachDBConnectorConfig.PROVIDE_TRANSACTION_METADATA, "false").build())) {
+            StringBuilder problemMessage = new StringBuilder();
+            boolean ok = config.validateAndRecord(
+                    CockroachDBConnectorConfig.ALL_FIELDS,
+                    (String message) -> problemMessage.append(message));
+            assertThat(problemMessage.toString()).isEmpty();
+            assertThat(ok).isTrue();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
     // Names and the default locale (debezium/dbz#3251): a name is matched in lower case.
     // In Turkish the lower case of "I" is a dotless letter, so with the default locale of such
     // a JVM a name with an upper case "I" matched nothing.
