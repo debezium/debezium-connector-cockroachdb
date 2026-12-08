@@ -156,6 +156,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     private static final int MAX_DEDUP_CACHE_SIZE = 10_000;
 
     private final CockroachDBConnectorConfig config;
+    /** The sink URI as the last statement carried it: the configured one and the parameters that the connector adds. */
+    private volatile String sinkUriOfTheStatement;
     /** The list of {@code cockroachdb.changefeed.sink.options}, as it goes into a statement. */
     private final String changefeedSinkOptions;
     /** The options of the {@code cockroachdb.changefeed.option.<name>} properties, as they go into a statement. */
@@ -468,7 +470,8 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             // sinkless changefeed streamed over SQL (sinkless mode).
             consumeChangefeedEvents(tables, offsetContext, context, hasPriorOffset);
         }
-        catch (SQLException e) {
+        catch (SQLException raw) {
+            final SQLException e = withoutSinkUri(raw);
             // CockroachDB is the authority on changefeed options (sink URI, enriched_properties,
             // privileges, and so on). Surface its message directly so an invalid value or a
             // permission problem is visible in the task status without digging into the cause chain.
@@ -865,8 +868,10 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         finally {
             scansRegardlessOfSnapshotMode = false;
         }
-        LOGGER.debug("Changefeed query: {}", query);
-        stmt.execute(query);
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Changefeed query: {}", withoutSinkUri(query));
+        }
+        executeSinkStatement(stmt, query);
         recordCreatedJobId(stmt, tables);
         recordScanTimestamp(tables, scanCursor);
         recordScanAtStart(tables, true);
@@ -950,6 +955,40 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
     }
 
     /**
+     * Runs a statement that contains the sink URI. An error message of CockroachDB can repeat the statement,
+     * so a failure goes on with the URI masked (see {@link ChangefeedSinkUri}).
+     */
+    private void executeSinkStatement(Statement stmt, String query) throws SQLException {
+        try {
+            stmt.execute(query);
+        }
+        catch (SQLException e) {
+            throw withoutSinkUri(e);
+        }
+    }
+
+    private String withoutSinkUri(String text) {
+        return ChangefeedSinkUri.redact(text, sinkUriOfTheStatement, config.getChangefeedSinkUri());
+    }
+
+    private SQLException withoutSinkUri(SQLException failure) {
+        return ChangefeedSinkUri.redact(failure, sinkUriOfTheStatement, config.getChangefeedSinkUri());
+    }
+
+    /**
+     * The bootstrap servers of the consumer of the connector: the property for them, or else the hosts and
+     * ports of the sink URI. The rest of the URI is no part of a broker address.
+     */
+    static String consumerBootstrapServers(CockroachDBConnectorConfig config) {
+        final String explicit = config.getChangefeedKafkaBootstrapServers();
+        if (explicit != null && !explicit.trim().isEmpty()) {
+            return explicit;
+        }
+        final String sinkUri = config.getChangefeedSinkUri();
+        return sinkUri == null ? null : ChangefeedSinkUri.bootstrapServers(sinkUri);
+    }
+
+    /**
      * Executes a sink changefeed creation and, for {@code snapshot.mode=when_needed} only, retries
      * once with a new initial scan when CockroachDB specifically rejects the stored cursor.
      *
@@ -959,9 +998,11 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             throws SQLException {
         final String startCursor = needsScanCursor(cursor, hasPriorOffset) ? CockroachDBConnection.clusterTimestamp(stmt.getConnection()) : cursor;
         String query = buildSinkChangefeedQuery(tables, startCursor, hasPriorOffset);
-        LOGGER.debug("Changefeed query: {}", query);
+        if (LOGGER.isDebugEnabled()) {
+            LOGGER.debug("Changefeed query: {}", withoutSinkUri(query));
+        }
         try {
-            stmt.execute(query);
+            executeSinkStatement(stmt, query);
             if (!hasPriorOffset || !isTimestampCursor(cursor)) {
                 changefeedStartedWithoutCursor();
             }
@@ -977,8 +1018,10 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
             logInvalidCursorRecovery(e);
             final String recoveryCursor = needsScanCursor(null, false) ? CockroachDBConnection.clusterTimestamp(stmt.getConnection()) : null;
             String recoveryQuery = buildSinkChangefeedQuery(tables, recoveryCursor, false);
-            LOGGER.debug("Invalid-cursor recovery changefeed query: {}", recoveryQuery);
-            stmt.execute(recoveryQuery);
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Invalid-cursor recovery changefeed query: {}", withoutSinkUri(recoveryQuery));
+            }
+            executeSinkStatement(stmt, recoveryQuery);
             changefeedStartedWithoutCursor();
             recordCreatedJobId(stmt, tables);
             recordScanTimestamp(tables, recoveryCursor);
@@ -2146,16 +2189,9 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
                 .collect(Collectors.toList());
 
         Properties props = new Properties();
-        String explicitBootstrap = config.getChangefeedKafkaBootstrapServers();
-        if (explicitBootstrap != null && !explicitBootstrap.trim().isEmpty()) {
-            props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, explicitBootstrap);
-        }
-        else {
-            String sinkUri = config.getChangefeedSinkUri();
-            if (sinkUri != null) {
-                String bootstrapServers = sinkUri.replaceFirst("^(?i)(kafka|PLAINTEXT|SSL|SASL_PLAINTEXT|SASL_SSL)://", "");
-                props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
-            }
+        final String bootstrapServers = consumerBootstrapServers(config);
+        if (bootstrapServers != null) {
+            props.put(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         }
         props.put(ConsumerConfig.GROUP_ID_CONFIG, config.getChangefeedKafkaConsumerGroupPrefix());
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class.getName());
@@ -3214,6 +3250,7 @@ public class CockroachDBStreamingChangeEventSource implements StreamingChangeEve
         // exactly what buildTopicName subscribes to.
         String separator = sinkUri.contains("?") ? "&" : "?";
         sinkUri = sinkUri + separator + "topic_prefix=" + sinkUriParameter(resolveTopicPrefix());
+        sinkUriOfTheStatement = sinkUri;
         query.append(" INTO '").append(sanitizeLiteral(sinkUri)).append("'");
 
         // full_table_name is kafka-specific: it drives the per-table topic naming the consumer
