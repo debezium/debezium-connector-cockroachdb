@@ -182,6 +182,13 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
     public static final Field SOURCE_INFO_STRUCT_MAKER = CommonConnectorConfig.SOURCE_INFO_STRUCT_MAKER
             .withDefault(CockroachDBSourceInfoStructMaker.class.getName());
 
+    /**
+     * A changefeed does not report which rows a transaction changed together, so the connector cannot provide
+     * transaction metadata and refuses the option (debezium/dbz#3269).
+     */
+    public static final Field PROVIDE_TRANSACTION_METADATA = CommonConnectorConfig.PROVIDE_TRANSACTION_METADATA
+            .withValidation(CockroachDBConnectorConfig::validateTransactionMetadata);
+
     public static final Field UNAVAILABLE_VALUE_PLACEHOLDER = RelationalDatabaseConnectorConfig.UNAVAILABLE_VALUE_PLACEHOLDER
             .withDescription("Placeholder for unavailable values (e.g. for toasted columns).");
 
@@ -609,7 +616,8 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
                     CHANGEFEED_SINK_TLS_CA_CERT_FILE,
                     CHANGEFEED_SINK_TLS_CLIENT_CERT_FILE,
                     CHANGEFEED_SINK_TLS_CLIENT_KEY_FILE,
-                    CHANGEFEED_MAX_TABLES_PER_CHANGEFEED)
+                    CHANGEFEED_MAX_TABLES_PER_CHANGEFEED,
+                    PROVIDE_TRANSACTION_METADATA)
             .create();
 
     public static final Field.Set ALL_FIELDS = Field.setOf(CONFIG_DEFINITION.all());
@@ -1048,6 +1056,15 @@ public class CockroachDBConnectorConfig extends RelationalDatabaseConnectorConfi
     private static boolean hasSourceProperty(String enrichedProperties) {
         return enrichedProperties != null
                 && Arrays.stream(enrichedProperties.split(",")).anyMatch(property -> "source".equals(property.trim()));
+    }
+
+    private static int validateTransactionMetadata(Configuration config, Field field, Field.ValidationOutput problems) {
+        if (config.getBoolean(field)) {
+            problems.accept(field, config.getString(field), "The connector cannot provide transaction metadata, because a CockroachDB changefeed "
+                    + "does not report which rows a transaction changed together. Remove the property or set it to false");
+            return 1;
+        }
+        return 0;
     }
 
     private static int validateChangefeedSinkType(Configuration config, Field field, Field.ValidationOutput problems) {
