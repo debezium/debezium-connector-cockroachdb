@@ -168,6 +168,16 @@ public class CockroachDBOffsetContext extends CommonOffsetContext<SourceInfo> {
         sourceInfo.setHlc(hlc);
     }
 
+    /**
+     * Sets the resolved timestamp that the events that follow carry as {@code source.resolved_ts}
+     * (debezium/dbz#3270): the latest one that the connector has received for every captured table since it
+     * started. It is not part of the offsets, so after a restart the field is empty until every table has
+     * delivered a resolved timestamp again.
+     */
+    public void setResolvedTimestamp(String resolvedTimestamp) {
+        sourceInfo.setResolvedTimestamp(resolvedTimestamp);
+    }
+
     @Override
     public TransactionContext getTransactionContext() {
         return transactionContext;

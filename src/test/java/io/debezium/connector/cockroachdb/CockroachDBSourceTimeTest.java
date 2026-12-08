@@ -203,6 +203,54 @@ class CockroachDBSourceTimeTest {
         assertThat(metricTimes).containsExactly(instant(RESOLVED + SECOND), instant(RESOLVED));
     }
 
+    // ---------------------------------------------------------------------------------------
+    // source.resolved_ts (debezium/dbz#3270): the resolved timestamp that every captured table
+    // has reached since the connector started.
+    // ---------------------------------------------------------------------------------------
+
+    @Test
+    void carriesNoResolvedTimestampBeforeTheConnectorHasReceivedOne() throws Exception {
+        process("\"ts_hlc\":\"" + (RESOLVED + SECOND) + ".0000000000\"");
+
+        assertThat(sourceBlocks.get(0).getString("resolved_ts")).isNull();
+    }
+
+    @Test
+    void carriesTheResolvedTimestampInTheEventsThatFollowIt() throws Exception {
+        final String first = (RESOLVED + SECOND) + ".0000000000";
+        final String second = (RESOLVED + 3 * SECOND) + ".0000000007";
+
+        resolved(first);
+        process("\"ts_hlc\":\"" + (RESOLVED + 2 * SECOND) + ".0000000000\"");
+        process("\"ts_hlc\":\"" + (RESOLVED + 2 * SECOND + 1) + ".0000000000\"");
+        resolved(second);
+        process("\"ts_hlc\":\"" + (RESOLVED + 4 * SECOND) + ".0000000000\"");
+
+        assertThat(sourceBlocks).extracting(block -> block.getString("resolved_ts")).containsExactly(first, first, second);
+    }
+
+    @Test
+    void carriesNoResolvedTimestampAfterARestartUntilTheNextOne() throws Exception {
+        final String before = (RESOLVED + SECOND) + ".0000000000";
+        final String after = (RESOLVED + 5 * SECOND) + ".0000000000";
+        resolved(before);
+        process("\"ts_hlc\":\"" + (RESOLVED + 2 * SECOND) + ".0000000000\"");
+        // What a restart does: the connector continues with the offsets of the last event. They hold the
+        // resolved timestamp as the cursor. What every table has reached since this start is not known yet.
+        offsetContext = new CockroachDBOffsetContext.Loader(config).load(offsetContext.getOffset());
+        assertThat(offsetContext.getCursor()).isEqualTo(before);
+
+        process("\"ts_hlc\":\"" + (RESOLVED + 3 * SECOND) + ".0000000000\"");
+        resolved(after);
+        process("\"ts_hlc\":\"" + (RESOLVED + 6 * SECOND) + ".0000000000\"");
+
+        assertThat(sourceBlocks).extracting(block -> block.getString("resolved_ts")).containsExactly(before, null, after);
+    }
+
+    private void resolved(String timestamp) throws Exception {
+        source.processChangefeedEvent(null, "{\"resolved\":\"" + timestamp + "\"}", ORDERS, offsetContext);
+    }
+
     private void process(String sourceFields) throws Exception {
         events++;
         // A message key and a row of its own, so that no event counts as a copy of the one before it.
