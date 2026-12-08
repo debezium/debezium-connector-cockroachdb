@@ -6,7 +6,9 @@
 package io.debezium.connector.cockroachdb;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
+import static org.mockito.Mockito.mock;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -20,6 +22,8 @@ import java.util.Map;
 import org.apache.kafka.common.config.Config;
 import org.apache.kafka.common.config.ConfigDef;
 import org.apache.kafka.common.config.ConfigValue;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.source.SourceTaskContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -109,6 +113,32 @@ public class CockroachDBConnectorTest {
 
         assertThat(errorsOf(result, CockroachDBConnectorConfig.CHANGEFEED_SINK_TYPE.name()))
                 .anyMatch(message -> message.contains("Must be 'kafka' or 'sinkless'"));
+    }
+
+    @Test
+    public void shouldReportTransactionMetadataWhenTheConfigurationIsValidated() throws Exception {
+        // A changefeed does not report which rows a transaction changed together (debezium/dbz#3269).
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(CockroachDBConnectorConfig.PROVIDE_TRANSACTION_METADATA.name(), "true");
+
+        final Config result = new CockroachDBConnector().validate(props);
+
+        assertThat(errorsOf(result, CockroachDBConnectorConfig.PROVIDE_TRANSACTION_METADATA.name()))
+                .anyMatch(message -> message.contains("cannot provide transaction metadata"));
+    }
+
+    @Test
+    public void shouldNotStartATaskWithTransactionMetadata() throws Exception {
+        // Kafka Connect starts the task of a connector that exists already without validating its
+        // configuration again. The task checks the fields itself (debezium/dbz#3269).
+        final Map<String, String> props = propertiesOfADatabaseThatDoesNotListen();
+        props.put(CockroachDBConnectorConfig.PROVIDE_TRANSACTION_METADATA.name(), "true");
+        final CockroachDBConnectorTask task = new CockroachDBConnectorTask();
+        task.initialize(mock(SourceTaskContext.class));
+
+        assertThatThrownBy(() -> task.start(props))
+                .isInstanceOf(ConnectException.class)
+                .hasMessageContaining("Error configuring an instance of CockroachDBConnectorTask");
     }
 
     @Test
